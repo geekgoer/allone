@@ -344,6 +344,7 @@ struct BookingLoad {
     int model;
     int guard_us;
     int release_us;
+    int deadline_us;
 };
 
 bool pair_qualified(int vehicle, int start, int finish, bool mixed) {
@@ -429,16 +430,22 @@ Json run_recovery_schedule(const Json& settings, std::vector<Vehicle>& fleet, ps
     const auto booking = settings.value("device_booking", Json::object());
     const bool test_booking = !booking.empty();
     const bool integrated_booking = booking.count("window_loads") != 0;
+    const bool live_arrivals = booking.value("live_arrivals", false);
+    const double demand_speed = booking.value("demand_speed_mps", 0.);
+    const int deferral_budget_us = booking.value("deferral_budget_us", int(reserve_ms*1000));
     const BookingLoad default_load{booking.value("model", 11), booking.value("guard_us", 0),
-                                   booking.value("release_us", 20000)};
+                                   booking.value("release_us", 20000), 0};
     const bool protect_booking = booking.value("protect", false);
     const bool latest_booking = booking.value("latest_start", false);
     std::vector<BookingLoad> loads;
     for (const auto& row : booking.value("window_loads", Json::array()))
-        loads.push_back({row.at("model"), row.at("guard_us"), row.at("release_us")});
+        loads.push_back({row.at("model"), row.at("guard_us"), row.at("release_us"), row.value("deadline_us", 0)});
     const auto valid_load = [&](const BookingLoad& load) {
         return (load.model == 11 || (load.model == 6 && !long_inputs.empty())) &&
-               (load.release_us == 12000 || load.release_us == 20000) &&
+               (live_arrivals ? (load.release_us >= 4000 && load.release_us < booked_ready_us &&
+                                  load.deadline_us >= 30000 && load.deadline_us <= 60000 &&
+                                  load.release_us + load.guard_us <= load.deadline_us)
+                              : (load.release_us == 12000 || load.release_us == 20000)) &&
                load.guard_us > 0 && load.guard_us < 25000;
     };
     const int latest_start_us = int((deadline_budget_ms - reserve_ms) * 1000);
@@ -446,13 +453,16 @@ Json run_recovery_schedule(const Json& settings, std::vector<Vehicle>& fleet, ps
     require((fleet.size() == 2 || (mixed && fleet.size() == 3)) && windows >= 2 &&
             (windows <= 3 || (windows == 4 && policy == "fixed")) && calls == 17 &&
             reserve_ms >= 0. && reserve_ms < deadline_budget_ms, "invalid schedule settings");
+    require(!live_arrivals || (integrated_booking && demand_speed > 0. && deferral_budget_us > 0 &&
+                                  deferral_budget_us <= int(reserve_ms*1000)), "invalid live arrival settings");
     if (integrated_booking) {
         require(mixed && loads.size() == 3 && latest_start_us >= booked_ready_us &&
                 (!protect_booking || latest_booking) && std::all_of(loads.begin(), loads.end(), valid_load),
                 "invalid mixed device booking");
         // Announce only windows that fit the known background job or can be reserved.
-        for (std::size_t w = 0; w < loads.size(); ++w)
-            supply[w] = protect_booking || loads[w].release_us + loads[w].guard_us <= latest_start_us;
+        if (!live_arrivals)
+            for (std::size_t w = 0; w < loads.size(); ++w)
+                supply[w] = protect_booking || loads[w].release_us + loads[w].guard_us <= latest_start_us;
     } else if (test_booking)
         require(policy == "fixed" && windows == 2 && spacing_ms == 75 && !shared_windows &&
                 !mixed && !compare_pairs && !compare_capacity && !protect && second_batch == calls &&
@@ -498,6 +508,7 @@ Json run_recovery_schedule(const Json& settings, std::vector<Vehicle>& fleet, ps
 
     PairState last_sent{{-1, -1, -1}};
     PairState pair_state{{pair_unstarted, pair_unstarted, mixed ? pair_unstarted : pair_finished}};
+    Json demand;
     int reserved = -1;
     bool followup_owed = false;
     bool need_followup = false;
@@ -537,6 +548,16 @@ Json run_recovery_schedule(const Json& settings, std::vector<Vehicle>& fleet, ps
         const auto sample_ms = duration_ms(window_start);
         sampled.store(true);
         if (pending.valid()) pending.get();
+        if (live_arrivals && w == 0) {
+            for (int i = 0; i < int(fleet.size()); ++i) {
+                const auto& v = fleet[i];
+                const auto& p = v.state.position;
+                const double outward = (p[1] < v.amplitude*std::sin(.6*p[0]) ? -1. : 1.)*v.state.velocity[1];
+                const bool active = outward >= demand_speed;
+                demand[v.name] = {{"outward_mps", outward}, {"active", active}};
+                if (!active) pair_state[i] = pair_finished;
+            }
+        }
         int pair_candidate = -1;
         double choose_us = 0.;
         if (compare_pairs) {
@@ -549,6 +570,9 @@ Json run_recovery_schedule(const Json& settings, std::vector<Vehicle>& fleet, ps
         const auto protect_until = latest_booking ? window_start + Us(latest_start_us) : held;
         const bool booking_claimed = booked && protect_booking && (integrated_booking
             ? (compare_pairs ? pair_candidate >= 0 : !recipients[w].empty()) : last_sent[1] == 0);
+        const auto decided_at = Clock::now();
+        long long arrived_us = 0;
+        bool background_first_required = false;
         std::array<long long, 4> booked_work{};
         auto run_booked_background = [&](Json& target) {
             const auto& input_pool = load.model == 6 ? long_inputs : inputs;
@@ -557,7 +581,14 @@ Json run_recovery_schedule(const Json& settings, std::vector<Vehicle>& fleet, ps
         };
         if (booked) {
             std::this_thread::sleep_until(carried_release);
-            if (before_booked_job(Clock::now(), held, load.guard_us, booking_claimed, protect_until))
+            const auto arrived = Clock::now();
+            arrived_us = clock_us(arrived);
+            // The arrival producer reveals this job after the current tentative selection.
+            // The background can resume after inference, while deadline_update still budgets command delivery.
+            background_first_required = live_arrivals && booking_claimed &&
+                std::max(arrived, held) + Us(deferral_budget_us + load.guard_us) > window_start + Us(load.deadline_us);
+            if (background_first_required ||
+                before_booked_job(arrived, held, load.guard_us, booking_claimed, protect_until))
                 run_booked_background(batch);
             std::this_thread::sleep_until(held);
         }
@@ -656,11 +687,21 @@ Json run_recovery_schedule(const Json& settings, std::vector<Vehicle>& fleet, ps
                 {"background_model",load.model},
                 {"background",booked_work}, {"ran_before",prefix != 0}};
         if (integrated_booking) phases.back()["announced_windows"] = supply;
+        if (live_arrivals) {
+            auto& log = phases.back()["device_booking"];
+            log["decided_ps_us"] = clock_us(decided_at);
+            log["arrived_ps_us"] = arrived_us;
+            log["deadline_us"] = clock_us(window_start) + load.deadline_us;
+            log["background_first_required"] = background_first_required;
+            log["deferral_budget_us"] = deferral_budget_us;
+        }
         if (second_batch != calls || compare) phases.back()["deferred_background_calls"] = deferred;
     }
     const auto start_ns = all_states.at(fleet.front().name).at("sample_ns");
-    return {{"states",std::move(all_states)}, {"requests",std::move(requests)}, {"windows",std::move(phases)},
-            {"background",std::move(background)}, {"start_ns",start_ns}};
+    Json result = {{"states",std::move(all_states)}, {"requests",std::move(requests)}, {"windows",std::move(phases)},
+                   {"background",std::move(background)}, {"start_ns",start_ns}};
+    if (live_arrivals) result["recovery_demand"] = std::move(demand);
+    return result;
 }
 
 Json run(const Json& spec, const std::string& host, const std::string& package) {
