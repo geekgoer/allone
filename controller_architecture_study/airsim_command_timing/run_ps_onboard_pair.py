@@ -28,6 +28,10 @@ def ssh_command(args):
     remote = shlex.join([args.binary, args.windows_ip, args.package])
     command = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5']
     board = [*command, args.board, 'exec ' + remote]
+    if getattr(args, 'ssh_bind', None):
+        command += ['-b', args.ssh_bind]
+        if not args.ssh_hop:
+            return [*command, args.board, 'exec ' + remote]
     return [*command, args.ssh_hop, shlex.join(board)] if args.ssh_hop else board
 
 
