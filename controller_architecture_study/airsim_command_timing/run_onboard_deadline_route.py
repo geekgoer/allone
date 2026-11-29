@@ -156,6 +156,8 @@ def run_case(args, client, gates, name, *, policy, calls, reserve, target=None, 
         booking = recovery_schedule.get('device_booking', {})
         if booking:
             expected_calls += (1 - calls) * len(booking.get('window_loads', [None]))
+        if 'queued_jobs' in recovery_schedule:
+            expected_calls = len(recovery_schedule['queued_jobs'])
     if len(native['background']) != expected_calls or any(a[1] > b[0] for a, b in zip(intervals, intervals[1:])):
         raise RuntimeError('Real DPU execution trace differs from the requested workload')
     summary = dict(native, policy=policy, target=target, background_calls=calls, adopted=adopted,

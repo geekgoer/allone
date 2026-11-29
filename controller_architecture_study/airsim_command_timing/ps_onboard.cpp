@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <fstream>
 #include <functional>
 #include <future>
@@ -347,6 +348,94 @@ struct BookingLoad {
     int deadline_us;
 };
 
+struct QueueTrial {
+    std::mutex mutex;
+    std::condition_variable changed;
+    int window = 0;
+    bool busy = false;
+    bool stopped = false;
+    std::future<Json> worker;
+
+    ~QueueTrial() {
+        if (!worker.valid()) return;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stopped = true;
+        }
+        changed.notify_all();
+        worker.wait();
+    }
+
+    bool acquire(Clock::time_point cutoff) {
+        std::unique_lock<std::mutex> lock(mutex);
+        return changed.wait_until(lock, cutoff, [&] { return !busy; }) && Clock::now() < cutoff;
+    }
+
+    void advance() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            ++window;
+        }
+        changed.notify_all();
+    }
+
+    Json run(const std::vector<BookingLoad>& jobs, Clock::time_point origin, int windows, int spacing_ms,
+             int latest_us, int correction_us, bool reserve, psdpu::LocalDpu& dpu,
+             const std::vector<f::Raw237>& inputs, const std::vector<f::Raw237>& long_inputs) {
+        Json trace = Json::array();
+        std::vector<std::size_t> pending;
+        std::size_t next = 0;
+        std::unique_lock<std::mutex> lock(mutex);
+        while (!stopped && trace.size() < jobs.size()) {
+            const auto now = Clock::now();
+            while (next < jobs.size() && origin + Us(jobs[next].release_us) <= now)
+                pending.push_back(next++);
+            const auto next_arrival = next == jobs.size() ? Clock::time_point::max() : origin + Us(jobs[next].release_us);
+            if (pending.empty()) {
+                changed.wait_until(lock, next_arrival);
+                continue;
+            }
+            const auto phase = origin + std::chrono::milliseconds(window * spacing_ms);
+            const auto ready = phase + Us(booked_ready_us);
+            if (window < windows && now >= ready) {
+                changed.wait(lock);
+                continue;
+            }
+            std::sort(pending.begin(), pending.end(), [&](std::size_t a, std::size_t b) {
+                return std::tie(jobs[a].deadline_us, a) < std::tie(jobs[b].deadline_us, b);
+            });
+            const auto id = pending.front();
+            const auto& job = jobs[id];
+            if (reserve && window < windows && now + Us(job.guard_us) > phase + Us(latest_us)) {
+                // Check every already released job in EDF order after the foreground device handoff.
+                auto finish = ready + Us(correction_us);
+                bool queue_fits = true;
+                for (auto i : pending) {
+                    finish += Us(jobs[i].guard_us);
+                    queue_fits &= finish <= origin + Us(jobs[i].deadline_us);
+                }
+                if (queue_fits) {
+                    changed.wait_until(lock, std::min(ready, next_arrival));
+                    continue;
+                }
+            }
+            const auto queued = pending.size();
+            pending.erase(pending.begin());
+            busy = true;
+            lock.unlock();
+            const auto& pool = job.model == 6 ? long_inputs : inputs;
+            const auto timing = timed_job(dpu, job.model, pool[id % pool.size()]);
+            lock.lock();
+            busy = false;
+            trace.push_back({{"id",id}, {"model",job.model}, {"release_us",clock_us(origin)+job.release_us},
+                             {"deadline_us",clock_us(origin)+job.deadline_us}, {"pending_at_dispatch",queued},
+                             {"timing",timing}});
+            changed.notify_all();
+        }
+        return trace;
+    }
+};
+
 bool pair_qualified(int vehicle, int start, int finish, bool mixed) {
     if (mixed && vehicle == 1) return start <= 1 && finish == 2;
     return (start == 0 && (finish == 2 || (vehicle == 0 && finish == 1))) ||
@@ -431,7 +520,9 @@ Json run_recovery_schedule(const Json& settings, std::vector<Vehicle>& fleet, ps
     const bool test_booking = !booking.empty();
     const bool integrated_booking = booking.count("window_loads") != 0;
     const bool live_arrivals = booking.value("live_arrivals", false);
-    const double demand_speed = booking.value("demand_speed_mps", 0.);
+    const auto queued_json = settings.value("queued_jobs", Json::array());
+    const bool continuous = !queued_json.empty();
+    const double demand_speed = settings.value("demand_speed_mps", booking.value("demand_speed_mps", 0.));
     const int deferral_budget_us = booking.value("deferral_budget_us", int(reserve_ms*1000));
     const BookingLoad default_load{booking.value("model", 11), booking.value("guard_us", 0),
                                    booking.value("release_us", 20000), 0};
@@ -449,12 +540,23 @@ Json run_recovery_schedule(const Json& settings, std::vector<Vehicle>& fleet, ps
                load.guard_us > 0 && load.guard_us < 25000;
     };
     const int latest_start_us = int((deadline_budget_ms - reserve_ms) * 1000);
+    std::vector<BookingLoad> jobs;
+    for (const auto& row : queued_json) {
+        const BookingLoad job{row.at("model"), row.at("guard_us"), row.at("release_us"), row.at("deadline_us")};
+        require((job.model == 11 || (job.model == 6 && !long_inputs.empty())) && job.guard_us > 0 &&
+                job.release_us >= 0 && (jobs.empty() || job.release_us >= jobs.back().release_us) &&
+                job.deadline_us >= job.release_us + job.guard_us && job.deadline_us <= 650000,
+                "invalid queued background job");
+        jobs.push_back(job);
+    }
     auto supply = all_pair_windows;
     require((fleet.size() == 2 || (mixed && fleet.size() == 3)) && windows >= 2 &&
             (windows <= 3 || (windows == 4 && policy == "fixed")) && calls == 17 &&
             reserve_ms >= 0. && reserve_ms < deadline_budget_ms, "invalid schedule settings");
     require(!live_arrivals || (integrated_booking && demand_speed > 0. && deferral_budget_us > 0 &&
                                   deferral_budget_us <= int(reserve_ms*1000)), "invalid live arrival settings");
+    require(!continuous || (!test_booking && mixed && jobs.size() <= 128 && demand_speed > 0. &&
+                latest_start_us >= booked_ready_us), "invalid continuous background queue settings");
     if (integrated_booking) {
         require(mixed && loads.size() == 3 && latest_start_us >= booked_ready_us &&
                 (!protect_booking || latest_booking) && std::all_of(loads.begin(), loads.end(), valid_load),
@@ -514,6 +616,12 @@ Json run_recovery_schedule(const Json& settings, std::vector<Vehicle>& fleet, ps
     bool need_followup = false;
     Json all_states, requests = Json::array(), phases = Json::array(), background = Json::array();
     const auto start = Clock::now();
+    QueueTrial queue;
+    if (continuous)
+        queue.worker = std::async(std::launch::async, [&] {
+            return queue.run(jobs, start, windows, spacing_ms, latest_start_us, 2100,
+                             settings.value("reserve_queue", false), dpu, inputs, long_inputs);
+        });
     for (int w = 0; w < windows; ++w) {
         std::this_thread::sleep_until(start + std::chrono::milliseconds(shared_windows ? offsets[w] : spacing_ms*w));
         const auto window_start = Clock::now();
@@ -523,7 +631,7 @@ Json run_recovery_schedule(const Json& settings, std::vector<Vehicle>& fleet, ps
         const bool compare = compare_capacity && w == 1;
         const bool booked = integrated_booking || (test_booking && w == 1);
         const auto& load = integrated_booking ? loads[w] : default_load;
-        const int total = booked ? 1 : (w == 1 ? second_batch : calls);
+        const int total = continuous ? 0 : (booked ? 1 : (w == 1 ? second_batch : calls));
         const bool cap = compare && (test == "fixed_reserve" || (test == "on_demand" && need_followup));
         const bool interrupt_on_ready = compare && test == "boundary" && need_followup;
         const bool old_reserve = protect && w == 1 && last_sent[1] == 0;
@@ -532,7 +640,7 @@ Json run_recovery_schedule(const Json& settings, std::vector<Vehicle>& fleet, ps
         for (int i = 0; i < int(fleet.size()); ++i) {
             auto& v = fleet[i];
             v.sample = pilot_rpc.call("falconTraceClock").as<std::uint64_t>();
-            if (i == 0 && !booked) pending = std::async(std::launch::async, [&] {
+            if (i == 0 && !booked && !continuous) pending = std::async(std::launch::async, [&] {
                 if (!interrupt_on_ready) {
                     append_background(dpu, inputs, limit, batch);
                     return;
@@ -548,7 +656,7 @@ Json run_recovery_schedule(const Json& settings, std::vector<Vehicle>& fleet, ps
         const auto sample_ms = duration_ms(window_start);
         sampled.store(true);
         if (pending.valid()) pending.get();
-        if (live_arrivals && w == 0) {
+        if ((live_arrivals || continuous) && w == 0) {
             for (int i = 0; i < int(fleet.size()); ++i) {
                 const auto& v = fleet[i];
                 const auto& p = v.state.position;
@@ -656,10 +764,26 @@ Json run_recovery_schedule(const Json& settings, std::vector<Vehicle>& fleet, ps
             phases.back()["background_deadline_us"] = clock_us(window_start) + 30000;
         }
         const int count = policy == "observe" || first < 0 ? 0 : (policy == "fixed" || shared_windows ? 1 : 2);
+        bool queue_released = false;
+        const auto release_queue = [&] {
+            queue_released = true;
+            queue.advance();
+        };
         for (int option = 0; option < count; ++option) {
             const int i = option == 0 ? first : 1-first;
+            if (continuous) {
+                const auto phase = start + std::chrono::milliseconds(spacing_ms*w);
+                std::this_thread::sleep_until(phase + Us(booked_ready_us));
+                if (!queue.acquire(phase + Us(latest_start_us))) {
+                    requests.push_back({{"window",w}, {"window_start_ns",fleet.front().sample},
+                        {"slot",requests.size()+1}, {"vehicle",fleet[i].name}, {"sample_ns",fleet[i].sample},
+                        {"accepted",false}, {"status","queue_blocked"}});
+                    break;
+                }
+            }
             auto row = deadline_update(fleet[i], int(requests.size())+1, pilot_rpc, dpu, calibration,
-                                       start, window_start, reserve_ms, false, resume_on_return);
+                                       start, window_start, reserve_ms, false, continuous
+                                           ? std::function<void()>(release_queue) : resume_on_return);
             row["window"] = w;
             row["window_start_ns"] = fleet.front().sample;
             if (row.at("accepted").get<bool>()) {
@@ -673,6 +797,7 @@ Json run_recovery_schedule(const Json& settings, std::vector<Vehicle>& fleet, ps
             requests.push_back(std::move(row));
             if (exhausted) break;
         }
+        if (continuous && !queue_released) queue.advance();
         if (deferred) {
             if (tail_pending.valid()) tail_pending.get();
             else if (booked) run_booked_background(tail);
@@ -697,10 +822,16 @@ Json run_recovery_schedule(const Json& settings, std::vector<Vehicle>& fleet, ps
         }
         if (second_batch != calls || compare) phases.back()["deferred_background_calls"] = deferred;
     }
+    Json queue_trace;
+    if (continuous) {
+        queue_trace = queue.worker.get();
+        for (const auto& job : queue_trace) background.push_back({job["timing"][2], job["timing"][3]});
+    }
     const auto start_ns = all_states.at(fleet.front().name).at("sample_ns");
     Json result = {{"states",std::move(all_states)}, {"requests",std::move(requests)}, {"windows",std::move(phases)},
                    {"background",std::move(background)}, {"start_ns",start_ns}};
-    if (live_arrivals) result["recovery_demand"] = std::move(demand);
+    if (live_arrivals || continuous) result["recovery_demand"] = std::move(demand);
+    if (continuous) result["background_queue"] = std::move(queue_trace);
     return result;
 }
 
@@ -737,7 +868,9 @@ Json run(const Json& spec, const std::string& host, const std::string& package) 
     const auto schedule = spec.value("recovery_schedule", Json::object());
     const auto booking = schedule.value("device_booking", Json::object());
     const auto loads = booking.value("window_loads", Json::array());
+    const auto queued = schedule.value("queued_jobs", Json::array());
     const bool needs_long = booking.value("model", 11) == 6 || std::any_of(loads.begin(), loads.end(),
+        [](const Json& load) { return load.at("model") == 6; }) || std::any_of(queued.begin(), queued.end(),
         [](const Json& load) { return load.at("model") == 6; });
     psdpu::LocalDpu dpu(pilot_models(needs_long));
     std::vector<f::Raw237> background_inputs, long_inputs;
