@@ -12,6 +12,8 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 from matplotlib.patches import FancyArrowPatch, FancyBboxPatch
 
+import extended_figures
+
 
 INK, MUTED, EDGE = '#15263D', '#4F647C', '#CAD6E1'
 BLUE, TEAL, RUST = '#1C5B97', '#087467', '#A24425'
@@ -236,6 +238,8 @@ def source_data(root, queue):
     if queue:
         source.append(queue)
         data['queue'] = read(root,queue)
+        data['extended'], extended_sources = extended_figures.extract(root,queue)
+        source.extend(extended_sources)
     data['sources_under_results'] = [s.as_posix() for s in source]
     data['source_sha256'] = {s.as_posix():hashlib.sha256((root/s).read_bytes()).hexdigest() for s in source}
     return data
@@ -261,6 +265,12 @@ def main():
         save(device(data),args.output,'04_device_handoff')
         if 'queue' in data:
             save(load_result(data),args.output,'05_continuous_queue')
+        if 'extended' in data:
+            extra = data['extended']
+            save(extended_figures.trajectory(extra),args.output,'06_trajectory_comparison')
+            save(extended_figures.workload(extra),args.output,'07_dpu_workload_timeline')
+            save(extended_figures.microbench(extra),args.output,'08_device_only_benchmark')
+            save(extended_figures.queue_tails(extra),args.output,'09_queue_wait_distribution')
     (args.output/'figure_data.json').write_text(json.dumps(data,indent=2)+'\n',encoding='utf-8')
 
 
