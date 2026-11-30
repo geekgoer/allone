@@ -105,8 +105,12 @@ def run_case(args, client, gates, name, *, policy, calls, reserve, target=None, 
                 ps.stdin.write(json.dumps(spec)+'\n')
                 ps.stdin.flush()
                 for line in ps.stdout:
-                    if line.startswith('{') and json.loads(line).get('ready'):
-                        break
+                    if line.startswith('{'):
+                        hello = json.loads(line)
+                        if hello.get('ready'):
+                            if (recovery_schedule or {}).get('correction_arm') and hello.get('joint_queue_version') != 1:
+                                raise RuntimeError('Trial requires the joint-queue PS binary')
+                            break
                     diagnostic.write(line)
                 else:
                     raise RuntimeError(f'PS failed to warm in {name}')

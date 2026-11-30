@@ -1,6 +1,7 @@
 // Native PS pilot for optional DPU corrections to the onboard AirSim loop.
 #include "features/features.hpp"
 #include "local_dpu.hpp"
+#include "correction_calendar.hpp"
 #include "rpc/airsim_rpc.hpp"
 #include <rpc/client.h>
 #include <algorithm>
@@ -20,6 +21,7 @@
 #include <tuple>
 
 namespace {
+using namespace corrections;
 using Json = nlohmann::json;
 using Clock = std::chrono::steady_clock;
 namespace f = psfeatures;
@@ -232,11 +234,12 @@ Json run_booking_bench(const std::string& package) {
 
 Json deadline_update(const Vehicle& v, int slot, rpc::client& pilot_rpc, psdpu::LocalDpu& dpu,
                      const f::Calibration& calibration, Clock::time_point start, Clock::time_point window_start,
-                     double reserve_ms, bool probe_late, const std::function<void()>& after_inference = {}) {
+                     double reserve_ms, bool probe_late, const std::function<void()>& after_inference = {},
+                     int model = 11) {
     const double before_ms = duration_ms(start);
     const double slack = deadline_budget_ms-duration_ms(window_start);
     Json row = {{"vehicle",v.name}, {"slot",slot}, {"sample_ns",v.sample}, {"before_ms",before_ms},
-                {"slack_ms",slack}, {"accepted",false}};
+                {"slack_ms",slack}, {"accepted",false}, {"model_id",model}};
     if (!probe_late && reserve_ms > slack) {
         row["status"] = "insufficient_time";
         return row;
@@ -246,8 +249,11 @@ Json deadline_update(const Vehicle& v, int slot, rpc::client& pilot_rpc, psdpu::
     state.acceleration=v.state.acceleration; state.angular_velocity=v.state.angular_velocity;
     const auto input = make_input(state, v.amplitude);
     row["encode_ms"] = duration_ms(start)-before_ms;
-    const auto r = dpu.infer(11, input);
+    const auto call_start = Clock::now();
+    const auto r = dpu.infer(model, input);
+    const auto call_us = clock_us(Clock::now()) - clock_us(call_start);
     if (after_inference) after_inference();
+    row["device_call_us"] = call_us;
     row["dpu_run_us"] = r.run_end_us-r.run_start_us;
     row["dpu_interval_us"] = {r.run_start_us, r.run_end_us};
     row["status"] = "dpu_rejected";
@@ -334,9 +340,6 @@ Json run_deadline_pair(const Json& spec, std::vector<Vehicle>& fleet, psairsim::
             {"reserve_ms",reserve_ms}, {"start_ns",start_ns}};
 }
 
-using PairState = std::array<int, 3>;
-constexpr int pair_unstarted = -1;
-constexpr int pair_finished = -2;
 constexpr int pair_windows = 4;
 using PairSupply = std::array<bool, pair_windows>;
 constexpr PairSupply all_pair_windows{{true, true, true, true}};
@@ -436,25 +439,6 @@ struct QueueTrial {
     }
 };
 
-bool pair_qualified(int vehicle, int start, int finish, bool mixed) {
-    if (mixed && vehicle == 1) return start <= 1 && finish == 2;
-    return (start == 0 && (finish == 2 || (vehicle == 0 && finish == 1))) ||
-           (start == 1 && finish == 3);
-}
-
-int pair_due(int vehicle, int state, int now, bool mixed) {
-    if (vehicle == 2) return mixed && state == pair_unstarted && (now == 1 || now == 2) ? 2 : -1;
-    if (mixed && vehicle == 0 && state == pair_unstarted) return now == 0 ? 0 : -1;
-    if (state == pair_unstarted) return now <= 1 ? 1 : -1;
-    if (state < 0 || !pair_qualified(vehicle, state, now, mixed)) return -1;
-    if (mixed) return 2;
-    return state == 0 ? 2 : 3;
-}
-
-void pair_record(PairState& state, int vehicle, int window) {
-    state[vehicle] = vehicle != 2 && state[vehicle] == pair_unstarted ? window : pair_finished;
-}
-
 int pair_max_completions(int window, PairState state, bool mixed, const PairSupply& supply) {
     if (window == (mixed ? 3 : pair_windows))
         return std::count(state.begin(), state.begin() + (mixed ? 3 : 2), pair_finished);
@@ -522,6 +506,24 @@ Json run_recovery_schedule(const Json& settings, std::vector<Vehicle>& fleet, ps
     const bool live_arrivals = booking.value("live_arrivals", false);
     const auto queued_json = settings.value("queued_jobs", Json::array());
     const bool continuous = !queued_json.empty();
+    const auto arm = settings.value("correction_arm", std::string{});
+    const bool compare_joint = !arm.empty();
+    const bool local_only = arm == "local";
+    const Costs costs{settings.value("small_guard_us", 0), settings.value("standard_guard_us", 0),
+                      settings.value("foreground_cap_us", 0)};
+    Table nominal{};
+    PairState next_release{};
+    int charged_us = 0;
+    if (compare_joint) {
+        require(continuous && mixed && pair_policy == "complete" && settings.at("reserve_queue") == true &&
+                (arm == "static" || arm == "order" || arm == "order11" || arm == "order5" ||
+                 arm == "joint" || arm == "lock_T" || local_only) &&
+                costs.small > 0 && costs.small < costs.standard && costs.standard <= 2100 &&
+                costs.cap >= 2*costs.standard + costs.small && costs.cap <= 3*costs.standard,
+                "invalid joint correction experiment");
+        // Freeze the table from nominal demand, without using this flight's state or load tape.
+        nominal = plan(0, {{-1,-1,-1}}, next_release, costs.cap, costs);
+    }
     const double demand_speed = settings.value("demand_speed_mps", booking.value("demand_speed_mps", 0.));
     const int deferral_budget_us = booking.value("deferral_budget_us", int(reserve_ms*1000));
     const BookingLoad default_load{booking.value("model", 11), booking.value("guard_us", 0),
@@ -619,7 +621,7 @@ Json run_recovery_schedule(const Json& settings, std::vector<Vehicle>& fleet, ps
     QueueTrial queue;
     if (continuous)
         queue.worker = std::async(std::launch::async, [&] {
-            return queue.run(jobs, start, windows, spacing_ms, latest_start_us, 2100,
+            return queue.run(jobs, start, local_only ? 0 : windows, spacing_ms, latest_start_us, 2100,
                              settings.value("reserve_queue", false), dpu, inputs, long_inputs);
         });
     for (int w = 0; w < windows; ++w) {
@@ -667,10 +669,16 @@ Json run_recovery_schedule(const Json& settings, std::vector<Vehicle>& fleet, ps
             }
         }
         int pair_candidate = -1;
+        int model = 11, period = 1;
         double choose_us = 0.;
         if (compare_pairs) {
             const auto begin = Clock::now();
-            pair_candidate = choose_pair(w, pair_state, pair_policy, mixed, supply);
+            if (compare_joint) {
+                const auto decision = decide(arm, w, pair_state, next_release, charged_us, costs, nominal);
+                pair_candidate = decision.action.vehicle;
+                model = decision.action.model;
+                period = decision.period;
+            } else pair_candidate = choose_pair(w, pair_state, pair_policy, mixed, supply);
             choose_us = std::chrono::duration<double, std::micro>(Clock::now() - begin).count();
         }
         const auto carried_release = window_start + Us(load.release_us);
@@ -759,6 +767,13 @@ Json run_recovery_schedule(const Json& settings, std::vector<Vehicle>& fleet, ps
             phases.back()["pair_state_before"] = pair_state;
             phases.back()["pair_choose_us"] = choose_us;
         }
+        if (compare_joint) {
+            phases.back()["model_id"] = first < 0 ? 0 : model;
+            phases.back()["period_ms"] = first < 0 ? 0 : period*spacing_ms;
+            phases.back()["next_release_window"] = next_release;
+            phases.back()["charged_before_us"] = charged_us;
+            if (first >= 0) next_release[first] = w + period;
+        }
         if (compare) {
             phases.back()["followup_required"] = need_followup;
             phases.back()["background_deadline_us"] = clock_us(window_start) + 30000;
@@ -777,18 +792,21 @@ Json run_recovery_schedule(const Json& settings, std::vector<Vehicle>& fleet, ps
                 if (!queue.acquire(phase + Us(latest_start_us))) {
                     requests.push_back({{"window",w}, {"window_start_ns",fleet.front().sample},
                         {"slot",requests.size()+1}, {"vehicle",fleet[i].name}, {"sample_ns",fleet[i].sample},
-                        {"accepted",false}, {"status","queue_blocked"}});
+                        {"accepted",false}, {"model_id",model}, {"status","queue_blocked"}});
                     break;
                 }
             }
             auto row = deadline_update(fleet[i], int(requests.size())+1, pilot_rpc, dpu, calibration,
                                        start, window_start, reserve_ms, false, continuous
-                                           ? std::function<void()>(release_queue) : resume_on_return);
+                                           ? std::function<void()>(release_queue) : resume_on_return, model);
+            if (compare_joint && row.count("device_call_us"))
+                charged_us += std::max(costs.guard(model), row.at("device_call_us").get<int>());
             row["window"] = w;
             row["window_start_ns"] = fleet.front().sample;
             if (row.at("accepted").get<bool>()) {
                 last_sent[i] = w;
-                if (compare_pairs) pair_record(pair_state, i, w);
+                if (compare_pairs && (!compare_joint || pair_due(i, pair_state[i], w, mixed) >= 0))
+                    pair_record(pair_state, i, w);
                 if (w == 0 && i == first && policy == "reserve") reserved = i;
                 if (w == 0 && compare_capacity)
                     need_followup = score[i] > settings.at("capacity_trigger_m").get<double>();
@@ -832,6 +850,13 @@ Json run_recovery_schedule(const Json& settings, std::vector<Vehicle>& fleet, ps
                    {"background",std::move(background)}, {"start_ns",start_ns}};
     if (live_arrivals || continuous) result["recovery_demand"] = std::move(demand);
     if (continuous) result["background_queue"] = std::move(queue_trace);
+    if (compare_joint) {
+        result["correction_arm"] = arm;
+        result["foreground_cap_us"] = costs.cap;
+        result["charged_us"] = charged_us;
+        result["nominal_table"] = Json::array();
+        for (const auto& a : nominal) result["nominal_table"].push_back({a.vehicle,a.model});
+    }
     return result;
 }
 
@@ -875,7 +900,7 @@ Json run(const Json& spec, const std::string& host, const std::string& package) 
     psdpu::LocalDpu dpu(pilot_models(needs_long));
     std::vector<f::Raw237> background_inputs, long_inputs;
     const auto checks = verify_models(dpu, package, background_inputs, needs_long ? &long_inputs : nullptr);
-    std::cout << Json{{"ready", true}, {"goldens", checks}}.dump() << std::endl;
+    std::cout << Json{{"ready", true}, {"goldens", checks}, {"joint_queue_version",1}}.dump() << std::endl;
     std::string start;
     require(bool(std::getline(std::cin, start)) && start == "GO", "start signal missing");
     if (spec.count("recovery_schedule"))
