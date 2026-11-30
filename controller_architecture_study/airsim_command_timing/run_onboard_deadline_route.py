@@ -116,7 +116,9 @@ def run_case(args, client, gates, name, *, policy, calls, reserve, target=None, 
                         if hello.get('ready'):
                             if (recovery_schedule or {}).get('correction_arm') and hello.get('joint_queue_version') != 1:
                                 raise RuntimeError('Trial requires the joint-queue PS binary')
-                            if (recovery_schedule or {}).get('state_policy') and hello.get('state_correction_version') != 1:
+                            required = (recovery_schedule or {}).get('state_feature_version', 1)
+                            if (recovery_schedule or {}).get('state_policy') and \
+                                    hello.get('state_correction_version', 0) < required:
                                 raise RuntimeError('Trial requires the state-correction PS binary')
                             break
                     diagnostic.write(line)

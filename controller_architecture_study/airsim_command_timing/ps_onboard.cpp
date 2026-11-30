@@ -510,6 +510,7 @@ Json run_recovery_schedule(const Json& settings, std::vector<Vehicle>& fleet, ps
     const auto arm = settings.value("correction_arm", std::string{});
     const auto state_policy = settings.value("state_policy", std::string{});
     const bool compare_states = !state_policy.empty();
+    const int state_version = settings.value("state_feature_version", 1);
     const bool compare_joint = !arm.empty();
     const bool local_only = arm == "local" || state_policy == "local";
     const Costs costs{settings.value("small_guard_us", 0), settings.value("standard_guard_us", 0),
@@ -521,7 +522,8 @@ Json run_recovery_schedule(const Json& settings, std::vector<Vehicle>& fleet, ps
     state_correction::Options state_options{};
     state_correction::Slots state_delivered{}, state_table{{-1,-1,-1}};
     if (compare_states) {
-        require(!compare_joint && continuous && mixed && pair_policy == "complete" &&
+        require((state_version == 1 || state_version == 2) &&
+                !compare_joint && continuous && mixed && pair_policy == "complete" &&
                 settings.at("reserve_queue") == true &&
                 (state_policy == "table" || state_policy == "group" || state_policy == "edf" ||
                  state_policy == "finish_first" || local_only) &&
@@ -707,8 +709,11 @@ Json run_recovery_schedule(const Json& settings, std::vector<Vehicle>& fleet, ps
                         const auto& p = v.state.position;
                         const auto& vel = v.state.velocity;
                         const auto observed = state_correction::observe(p[0], p[1], vel[0], vel[1], gate_x,
-                                                                        v.amplitude*std::sin(.6*gate_x));
-                        state_options[i] = state_correction::classify(observed, profiles);
+                                                                        v.amplitude*std::sin(.6*gate_x),
+                                                                        state_version == 2);
+                        const auto& tolerance = state_version == 2 ? state_correction::aligned_radius :
+                                                                    state_correction::radius;
+                        state_options[i] = state_correction::classify(observed, profiles, tolerance);
                         demand[v.name] = {{"features",observed}, {"options",state_options[i]},
                                           {"dose",state_correction::dose(state_options[i])}};
                     }
@@ -913,6 +918,7 @@ Json run_recovery_schedule(const Json& settings, std::vector<Vehicle>& fleet, ps
     }
     if (compare_states) {
         result["state_policy"] = state_policy;
+        result["state_feature_version"] = state_version;
         result["foreground_cap_us"] = costs.cap;
         result["charged_us"] = charged_us;
         result["state_table"] = state_table;
@@ -961,7 +967,7 @@ Json run(const Json& spec, const std::string& host, const std::string& package) 
     std::vector<f::Raw237> background_inputs, long_inputs;
     const auto checks = verify_models(dpu, package, background_inputs, needs_long ? &long_inputs : nullptr);
     std::cout << Json{{"ready", true}, {"goldens", checks}, {"joint_queue_version",1},
-                      {"state_correction_version",1}}.dump() << std::endl;
+                      {"state_correction_version",2}}.dump() << std::endl;
     std::string start;
     require(bool(std::getline(std::cin, start)) && start == "GO", "start signal missing");
     if (spec.count("recovery_schedule"))

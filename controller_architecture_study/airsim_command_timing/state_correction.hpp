@@ -13,6 +13,7 @@ using Features = std::array<double, 3>;
 using Options = std::array<int, 3>;
 using Slots = std::array<int, 3>;
 constexpr Features radius{{.16, .075, .10}};
+constexpr Features aligned_radius{{.16, .003, .10}};
 constexpr int windows = 3;
 
 struct Profile {
@@ -20,8 +21,13 @@ struct Profile {
     int options;
 };
 
-inline Features observe(double x, double y, double vx, double vy, double gate, double center) {
-    return {{(gate - x) / std::max(.25, vx), std::abs(y - center), y < center ? -vy : vy}};
+inline Features observe(double x, double y, double vx, double vy, double gate, double center,
+                        bool aligned = false) {
+    const double forward = std::max(.25, vx);
+    const double lateral = y - center;
+    const double outward = lateral < 0. ? -vy : vy;
+    const double phase_shift = aligned ? ((gate - 1.75) - x) / forward : 0.;
+    return {{(gate - x) / forward, std::abs(lateral) + outward * phase_shift, outward}};
 }
 
 // Valid options are subsets of windows: zero (local), one, or two corrections.
@@ -36,14 +42,15 @@ inline int dose(int options) {
     return -1;
 }
 
-inline int classify(const Features& observed, const std::vector<Profile>& profiles) {
+inline int classify(const Features& observed, const std::vector<Profile>& profiles,
+                    const Features& tolerance = radius) {
     if (!std::all_of(observed.begin(), observed.end(), [](double x) { return std::isfinite(x); }))
         return 0;
     int common = -1;
     for (const auto& profile : profiles) {
         bool nearby = true;
-        for (std::size_t k = 0; k < radius.size(); ++k)
-            nearby &= std::abs(observed[k] - profile.features[k]) <= radius[k];
+        for (std::size_t k = 0; k < tolerance.size(); ++k)
+            nearby &= std::abs(observed[k] - profile.features[k]) <= tolerance[k];
         if (nearby) common &= profile.options;
     }
     return std::max(0, common);

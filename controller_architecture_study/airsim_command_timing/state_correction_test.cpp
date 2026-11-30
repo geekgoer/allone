@@ -36,6 +36,13 @@ int main() {
     assert(classify(reading, uncertain) == 0 && classify({{1.,1.,.4}}, profiles) == 0);
     assert(classify({{1.,.4,std::numeric_limits<double>::infinity()}}, profiles) == 0);
     assert(dose(0) == -1 && dose(1) == 0 && dose(16) == 1 && dose(32+64) == 2);
+    const auto at_anchor = observe(7.75, 1.4, 1.5, .375, 9.5, 1., true);
+    const auto downstream = observe(7.77, 1.405, 1.5, .375, 9.5, 1., true);
+    assert(std::abs(at_anchor[1] - downstream[1]) < 1e-12);
+    const std::vector<Profile> doses{{at_anchor, 16}, {{at_anchor[0], .416, at_anchor[2]}, 32}};
+    assert(classify(at_anchor, doses) == 0);
+    assert(classify(at_anchor, doses, aligned_radius) == 16);
+    assert(classify({{at_anchor[0], .408, at_anchor[2]}}, doses, aligned_radius) == 0);
 
     int cases = 0;
     for (int a : {0,1,2,4,16,4+16,8,32,64,8+32,32+64})
