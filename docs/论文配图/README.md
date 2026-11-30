@@ -13,6 +13,8 @@
 | 7 DPU 执行与后台积压 | 固定高负载第 1 组的后台发布时间、期限和算子。上图显示真实 DPU 推理时间，下图显示有多少已发布的后台任务还没派发。 | [PDF](07_dpu_workload_timeline.pdf) · [SVG](07_dpu_workload_timeline.svg) · [PNG](07_dpu_workload_timeline.png) |
 | 8 纯板端 DPU 基准 | 只看设备，扫描长后台何时到达。左图看纠偏能否在给定预算内完成，右图看这道保护给后台增加多少完成延迟。 | [PDF](08_device_only_benchmark.pdf) · [SVG](08_device_only_benchmark.svg) · [PNG](08_device_only_benchmark.png) |
 | 9 后台排队尾延迟 | 横轴是从发布到派发的等待，纵轴是在这个时间内轮到的后台任务比例。三档横轴范围不同。 | [PDF](09_queue_wait_distribution.pdf) · [SVG](09_queue_wait_distribution.svg) · [PNG](09_queue_wait_distribution.png) |
+| 10 卸载前后工作量 | 中文组会示意图。左边说明旧方案中每架飞机的每次更新都经过 RPC、PS 和共享 DPU；右边说明当前方案把基础控制移到每架虚拟飞机，DPU 只承担额外纠偏。 | [PDF](10_workload_offload_architecture.pdf) · [SVG](10_workload_offload_architecture.svg) · [PNG](10_workload_offload_architecture.png) |
+| 11 排队机制时间轴 | 中文组会示意图。左边用 20 ms 发布与 36.66 ms 状态 RPC 解释跨周期等待；右边说明本地更新绕过 DPU，以及普通长推理如何挡住纠偏、最晚启动留位如何处理。 | [PDF](11_queue_mechanism_before_after.pdf) · [SVG](11_queue_mechanism_before_after.svg) · [PNG](11_queue_mechanism_before_after.png) |
 
 图 2 的两组子图来自不同的试验。左图有 12 个可比飞机三元组，每个点使用立即采用臂减纯机载臂的门边净空，显示原始差值。右图有 16 场，空窗阈值和过门结果沿用原试验。图 3 与图 4 用特定试次解释机制，汇总数字和适用条件见[工程框架](../工程Framework.md)和[研究发现与证据](../../controller_architecture_study/docs/Route-B论文研究发现与证据.md)。
 
@@ -31,4 +33,10 @@
 
 ```powershell
 python 'docs/论文配图/render_figures.py' --data 'docs/论文配图/figure_data.json' --output '.tmp/route_b_figures'
+```
+
+图 10–11 是解释运行机制的示意图，不是从单次执行 trace 重建的数据图。图内引用的 20 ms、36.66 ms、1.32—11.77 ms、38—39 ms 以及留位示例分别来自组会报告链接的历史诊断和设备试验，不能跨试验直接相加。复画命令如下：
+
+```powershell
+python 'docs/论文配图/workload_offload_figures.py' --output 'docs/论文配图'
 ```
