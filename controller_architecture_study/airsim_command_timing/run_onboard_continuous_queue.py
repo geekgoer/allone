@@ -52,7 +52,7 @@ def make_jobs(level, seed, guard):
     return jobs
 
 
-def audit(flight, reference, jobs, healthy):
+def audit(flight, reference, jobs, healthy, *, options=OPTIONS):
     state_ok = all(matched(reference['states'][v], flight['states'][v])['matched'] for v in AMPLITUDES)
     pulse_ok = all(abs(flight['velocity_step'][v]['x_m'] - reference['velocity_step'][v]['x_m']) <= .022 and
                    abs(flight['velocity_step'][v]['requested_delta_mps'] -
@@ -62,8 +62,9 @@ def audit(flight, reference, jobs, healthy):
     window_ok = len(windows) == len(WINDOWS) and all(
         abs((w['start_ns']-origin_ns)/1e6-t) <= 6 for w,t in zip(windows, WINDOWS))
     adopted = {u['window']: u['vehicle'] for u in flight['adopted'].values() if u['on_time']}
-    complete = {v: v != healthy and tuple(w for w in sorted(adopted) if adopted[w] == v) in OPTIONS[v]
-                for v in AMPLITUDES}
+    complete = {} if options is None else {
+        v: v != healthy and tuple(w for w in sorted(adopted) if adopted[w] == v) in options[v]
+        for v in AMPLITUDES}
     trace = sorted(flight['background_queue'], key=lambda row: row['id'])
     assert [j['id'] for j in trace] == list(range(len(jobs)))
     origin = trace[0]['release_us']-jobs[0]['release_us']

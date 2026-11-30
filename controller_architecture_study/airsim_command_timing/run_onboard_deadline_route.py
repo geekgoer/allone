@@ -27,7 +27,8 @@ ROOMY = 6
 DEADLINE_MS = 30.
 
 
-def trigger(target, stop, pulse_offset_m=.26, *, amplitudes=AMPLITUDES, paired_steps=None):
+def trigger(target, stop, pulse_offset_m=.26, *, amplitudes=AMPLITUDES, paired_steps=None,
+            gate_x=GATES[-1], threshold=THRESHOLD):
     world = require_airsim().MultirotorClient(ip='127.0.0.1', port=PORT, timeout_value=3)
     steps = paired_steps if paired_steps is not None else ({target: STEP_MPS} if target else {})
     events = {}
@@ -36,13 +37,13 @@ def trigger(target, stop, pulse_offset_m=.26, *, amplitudes=AMPLITUDES, paired_s
             while not stop.is_set():
                 timer.wait([], perf_counter()+.004)
                 positions = {v: sample(rpc, v)[1].position[0] for v in amplitudes}
-                pending = [v for v in steps if v not in events and positions[v] >= THRESHOLD-pulse_offset_m]
+                pending = [v for v in steps if v not in events and positions[v] >= threshold-pulse_offset_m]
                 if pending:
                     for v in pending:
-                        center = amplitudes[v]*math.sin(.6*GATES[-1])
+                        center = amplitudes[v]*math.sin(.6*gate_x)
                         events[v] = kick(world, v, center, steps[v])
                     continue
-                if len(events) == len(steps) and min(positions.values()) >= THRESHOLD:
+                if len(events) == len(steps) and min(positions.values()) >= threshold:
                     return events if paired_steps is not None else events.get(target)
     finally:
         world.client.close()
@@ -80,13 +81,18 @@ def trigger_staged(stop, start_ps, amplitudes, gate_x, threshold, first_step, se
 
 def run_case(args, client, gates, name, *, policy, calls, reserve, target=None, fixed='Drone2',
              overlap=False, recovery_commands=1, recovery_schedule=None, staged=None, pulse_offset_m=.26,
-             paired_steps=None):
+             paired_steps=None, gate_distances=None):
     path = args.output/name
     amplitudes, distances, threshold = AMPLITUDES, GATES, THRESHOLD
     if staged is not None:
         amplitudes, distances, threshold, steps = staged
     if paired_steps is not None:
         amplitudes, perturbations = paired_steps
+    if gate_distances is not None:
+        if staged is not None:
+            raise ValueError('A staged trial already specifies its gates')
+        distances = gate_distances
+        threshold = distances[-1] - 1.75
     gate_x = distances[-1]
     spec = dict(policy='deadline_pair', fixed_period_slots=1, fixed_model=11, request_budget=2,
                 pair_policy=policy, pair_static=fixed, pair_background_calls=calls, pair_reserve_ms=reserve,
@@ -110,6 +116,8 @@ def run_case(args, client, gates, name, *, policy, calls, reserve, target=None, 
                         if hello.get('ready'):
                             if (recovery_schedule or {}).get('correction_arm') and hello.get('joint_queue_version') != 1:
                                 raise RuntimeError('Trial requires the joint-queue PS binary')
+                            if (recovery_schedule or {}).get('state_policy') and hello.get('state_correction_version') != 1:
+                                raise RuntimeError('Trial requires the state-correction PS binary')
                             break
                     diagnostic.write(line)
                 else:
@@ -118,7 +126,8 @@ def run_case(args, client, gates, name, *, policy, calls, reserve, target=None, 
                 def feed(stop):
                     if staged is None:
                         event = trigger(target, stop, pulse_offset_m, amplitudes=amplitudes,
-                                        paired_steps=perturbations if paired_steps is not None else None)
+                                        paired_steps=perturbations if paired_steps is not None else None,
+                                        gate_x=gate_x, threshold=threshold)
                         stdout, _ = ps.communicate(input='GO\n', timeout=5)
                     else:
                         def start_ps():
