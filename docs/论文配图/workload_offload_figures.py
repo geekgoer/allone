@@ -100,14 +100,15 @@ def rounded_box(
         )
 
 
-def arrow(ax, start, end, *, color=MUTED, width=1.2, style="-|>") -> None:
+def arrow(ax, start, end, *, color=MUTED, width=1.2, linestyle="-") -> None:
     ax.add_patch(
         FancyArrowPatch(
             start,
             end,
-            arrowstyle=style,
+            arrowstyle="-|>",
             mutation_scale=11,
             linewidth=width,
+            linestyle=linestyle,
             color=color,
             shrinkA=2,
             shrinkB=2,
@@ -131,66 +132,84 @@ def panel(ax, x: float, y: float, w: float, h: float, title: str, face: str) -> 
 
 
 def architecture_figure():
-    fig, ax = plt.subplots(figsize=(190 / 25.4, 118 / 25.4), layout="constrained")
+    fig, ax = plt.subplots(figsize=(225 / 25.4, 139 / 25.4))
+    fig.subplots_adjust(left=.012, right=.988, bottom=.05, top=.92)
     ax.set_xlim(0, 100)
     ax.set_ylim(0, 100)
     ax.axis("off")
-    fig.suptitle("基础控制从共享链路移到每架飞机后，DPU 只处理额外纠偏", fontsize=12.8, weight="bold")
+    fig.suptitle("路线 B 的工作量分工与在线调度", fontsize=15, weight="bold", y=.975)
+    panel(ax, 1, 4, 60, 94, "A  旧版路线 B · Zynq 集中控制＋在线改配置", "#F6F8FB")
+    panel(ax, 63, 4, 36, 94, "B  本地控制＋共享 DPU 额外纠偏", "#F3FAF7")
 
-    panel(ax, 1.0, 5.0, 47.5, 88.0, "A  旧方案：每次更新都走中央链路", "#FFF9F3")
-    panel(ax, 51.5, 5.0, 47.5, 88.0, "B  当前方案：日常控制留在本地", "#F3FAF7")
+    ax.text(4, 87.5, "Zynq CPU（PS） · 每周期控制", color=BLUE, weight="bold", fontsize=8.7)
+    ax.text(35.7, 87.5, "Zynq CPU（PS） · 独立规划线程", color=PURPLE, weight="bold", fontsize=8.7)
+    control = [
+        (75, "按周期发布 → 每机采样", "向 AirSim 读状态和碰撞信息（RPC）"),
+        (63, "估算这次命令最晚何时要生效", "结合旧命令保持时间、周期和样本年龄"),
+        (51, "准备 237 维 DNN 输入", "按各自期限登记输入已就绪的任务"),
+    ]
+    planner = [
+        (75, "读取全组日历快照", "复制各机观测、在途任务和期限"),
+        (63, "诊断瓶颈并试调 T、c、σ", "试改周期、模型或顺序，再检查全组"),
+        (51, "提交前再核对", "检查日历及控制版本、期限和发布时间"),
+    ]
+    for x, w, nodes, color, fill in (
+        (4, 25, control, BLUE, LIGHT_BLUE),
+        (35.5, 22.8, planner, PURPLE, "#F6EFF7"),
+    ):
+        for y, title, detail in nodes:
+            rounded_box(ax, x, y, w, 8.5, title, detail, edge=color, face=fill)
+            if y > 51:
+                arrow(ax, (x + w / 2, y - .1), (x + w / 2, y - 3.4), color=color)
 
-    for x, label in zip((4.5, 19.5, 36.5), ("无人机 1", "无人机 2", "无人机 N")):
-        rounded_box(ax, x, 77.5, 8.0, 7.0, label, "每周期发布", edge=ORANGE, title_size=7.5, detail_size=6.4)
-        arrow(ax, (x + 4.0, 77.3), (24.7, 69.8), color=ORANGE, width=1.0)
-    rounded_box(
-        ax, 13.7, 60.5, 22.0, 9.0, "跨机状态读取（RPC）", "代表性旧日志曾观测 36.66 ms",
-        edge=ORANGE, face=LIGHT_ORANGE,
-    )
-    rounded_box(ax, 13.7, 46.7, 22.0, 8.5, "PS 构造参考与 237D 输入", "所有飞机都要经过", edge=BLUE, face=LIGHT_BLUE)
-    rounded_box(ax, 13.7, 32.7, 22.0, 8.5, "共享 DPU 串行推理", "多架飞机的任务在同一设备排队", edge=RED, face="#FCEDE8")
-    rounded_box(
-        ax, 13.7, 18.7, 22.0, 8.5, "命令 RPC 与飞控采用", "另有确认返回 38—39 ms 的旧样本",
-        edge=ORANGE, face=LIGHT_ORANGE,
-    )
-    for y1, y2 in ((60.3, 55.4), (46.5, 41.4), (32.5, 27.4)):
-        arrow(ax, (24.7, y1), (24.7, y2), color=RED if y1 == 46.5 else MUTED)
-    ax.text(
-        24.7, 10.4,
-        "日常跟踪和紧急纠偏共用整条路径\n上一批还没完成，下一周期的任务可能已经到达",
-        ha="center", va="center", color=RED, fontsize=8.3, weight="bold",
-    )
+    # The planner reads/writes calendar state. Only prepared control jobs enter the ready set.
+    rounded_box(ax, 4, 35.7, 54.3, 10.4, "同一份任务日历和同一把锁",
+                "各机就绪控制任务（期限有紧有松）在同一集合，默认取最早到期的任务",
+                edge=RED, face="#FFF3E9", title_size=10.1, detail_size=8.0)
+    arrow(ax, (16.5, 50.7), (16.5, 46.3), color=BLUE)
+    arrow(ax, (46.9, 50.7), (46.9, 46.3), color=PURPLE, linestyle="--")
+    ax.text(48.4, 48.6, "通过才写回", va="center", color=PURPLE, fontsize=7.2)
+    ax.plot([30, 32.3, 32.3], [46.3, 46.3, 79.3], color=PURPLE, ls="--", lw=1.1)
+    arrow(ax, (32.3, 79.3), (35.35, 79.3), color=PURPLE, linestyle="--")
 
-    for label, x in zip(("无人机 1", "无人机 2", "无人机 N"), (54.5, 68.0, 81.5)):
-        rounded_box(ax, x, 77.5, 10.5, 7.0, label, "读取本机状态", edge=GREEN, title_size=7.7, detail_size=6.4)
-        rounded_box(
-            ax, x, 63.5, 10.5, 8.2, "本地基础控制", "约 20 ms 更新\n速度／高度／航向",
-            edge=GREEN, face=LIGHT_GREEN, title_size=7.2, detail_size=6.0,
-        )
-        rounded_box(ax, x, 50.0, 10.5, 7.2, "SimpleFlight", "姿态与电机", edge=GREEN, title_size=7.2, detail_size=6.1)
-        arrow(ax, (x + 5.25, 77.3), (x + 5.25, 71.9), color=GREEN)
-        arrow(ax, (x + 5.25, 63.3), (x + 5.25, 57.4), color=GREEN)
-    ax.text(73.2, 44.7, "日常更新不经过 PS、网线或 DPU", ha="center", va="center", color=GREEN, fontsize=8.2, weight="bold")
+    rounded_box(ax, 4, 22.8, 25, 8, "派发检查 → 共享 DPU", "取日历锁再选任务／模型，整次推理运行",
+                edge=BLUE, face=LIGHT_BLUE)
+    rounded_box(ax, 34.3, 22.8, 24, 8, "PS 下发 → AirSim 飞控", "推理后也查日历，换算和发送命令",
+                edge=BLUE, face=LIGHT_BLUE)
+    arrow(ax, (16.5, 35.5), (16.5, 31), color=BLUE)
+    arrow(ax, (29.2, 26.8), (34.1, 26.8), color=BLUE)
+    rounded_box(ax, 4, 7.8, 54.3, 10.1, "十二机实测 · 一次派发等锁已用完剩余时间",
+                "离期限还剩 8.54 ms，取锁耗时 10.23 ms。规划快照在这段时间内构建。",
+                edge=RED, face="#FFF3E9", title_size=9.5, detail_size=7.9)
 
-    rounded_box(
-        ax, 54.5, 27.5, 18.5, 8.2, "PS 选择需要纠偏的飞机", "只为被选中的飞机准备 237D",
-        edge=BLUE, face=LIGHT_BLUE, title_size=7.7, detail_size=6.4,
-    )
-    rounded_box(ax, 77.5, 27.5, 14.0, 8.2, "共享 DPU", "执行 DNN 纠偏", edge=RED, face="#FCEDE8", title_size=8.0, detail_size=6.5)
-    rounded_box(
-        ax, 54.5, 14.0, 18.5, 7.2, "普通 DPU 请求", "其他飞机或较不紧急的任务",
-        edge=ORANGE, face=LIGHT_ORANGE, title_size=7.7, detail_size=6.4,
-    )
-    rounded_box(ax, 77.5, 14.0, 14.0, 7.2, "调度与留位", "决定谁先运行", edge=PURPLE, face="#F6EFF7", title_size=7.9, detail_size=6.4)
-    arrow(ax, (73.2, 31.6), (77.3, 31.6), color=BLUE)
-    arrow(ax, (73.2, 17.6), (77.3, 17.6), color=ORANGE)
-    arrow(ax, (84.5, 21.4), (84.5, 27.3), color=PURPLE)
-    arrow(ax, (77.3, 32.0), (73.2, 49.8), color=BLUE)
+    ax.text(66, 87.5, "Windows AirSim · 每架虚拟飞机", color=GREEN, weight="bold", fontsize=8.7)
+    rounded_box(ax, 67, 75, 25.8, 8.5, "本地读状态并跟踪路线", "约每 20 ms 算速度、高度、航向目标",
+                edge=GREEN, face=LIGHT_GREEN)
+    rounded_box(ax, 67, 63, 25.8, 8, "飞控选择目标并执行", "有效的 DNN 命令可短时优先",
+                edge=GREEN, face=LIGHT_GREEN)
+    arrow(ax, (79.9, 74.8), (79.9, 71.2), color=GREEN)
+    ax.hlines(59, 65.6, 97.4, colors=EDGE, linewidth=.75)
+    ax.text(67, 55.2, "Zynq · 额外纠偏通道", color=BLUE, weight="bold", fontsize=8.7)
+    rounded_box(ax, 67, 42, 25.8, 8.5, "PS 采样和选机", "RPC 取状态，给选中的飞机准备 237 维输入",
+                edge=BLUE, face=LIGHT_BLUE)
+    rounded_box(ax, 67, 29, 16, 8.5, "安排纠偏与留位", "看后续纠偏和后台期限",
+                edge=BLUE, face=LIGHT_BLUE, title_size=8.4)
+    rounded_box(ax, 86.3, 29, 10.5, 8.5, "实验后台", "额外推理请求", edge="#946600", face=LIGHT_ORANGE,
+                title_size=8.3, detail_size=7.0)
+    rounded_box(ax, 67, 16, 25.8, 8.5, "共享 DPU", "执行额外纠偏和实验后台推理",
+                edge=BLUE, face=LIGHT_BLUE)
+    arrow(ax, (75, 41.8), (75, 37.7), color=BLUE)
+    arrow(ax, (86.1, 33.25), (83.2, 33.25), color="#946600")
+    arrow(ax, (75, 28.8), (75, 24.7), color=BLUE)
+    ax.plot([93, 97.8, 97.8], [20.25, 20.25, 67], color=BLUE, lw=1.15)
+    arrow(ax, (97.8, 67), (93.1, 67), color=BLUE)
+    ax.text(96.2, 48.9, "PS 将纠偏发回", color=BLUE, fontsize=7.1, rotation=90, ha="center", va="center")
+    ax.text(66.8, 8.9, "基础更新直接交本机飞控，绕开共享链路。", color="#0C6C54", fontsize=7.8, weight="bold")
 
     fig.text(
-        0.5, 0.015,
-        "机制示意，不按面积表示计算量。36.66 ms 与 38—39 ms 来自不同诊断点，不能相加成一条请求的端到端时延。",
-        ha="center", va="bottom", fontsize=7.5, color=MUTED,
+        .5, .022,
+        "流程示意。紫色虚线表示读取／写入日历。右图的本地控制运行在 Windows 主机 CPU 上。",
+        ha="center", va="bottom", fontsize=8.0, color=MUTED,
     )
     return fig
 
