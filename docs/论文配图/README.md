@@ -1,6 +1,6 @@
 # 路线 B 论文配图
 
-图 1–9 使用英文，图 10–11 使用中文。以下是组会讲解和图注。SVG 保留可编辑文字，PDF 用于排版，PNG 为 300 dpi 的预览。图采用通用稿件版式。
+图 1–9 使用英文，图 10–13 使用中文。以下是组会讲解和图注。SVG 保留可编辑文字，PDF 用于排版，PNG 为 300 dpi 的预览。图采用通用稿件版式。
 
 | 图 | 讲什么 | 文件 |
 | --- | --- | --- |
@@ -15,6 +15,8 @@
 | 9 后台排队尾延迟 | 横轴是从发布到派发的等待，纵轴是在这个时间内轮到的后台任务比例。三档横轴范围不同。 | [PDF](09_queue_wait_distribution.pdf) · [SVG](09_queue_wait_distribution.svg) · [PNG](09_queue_wait_distribution.png) |
 | 10 卸载前后工作量 | 左侧画旧版路线 B 的周期控制、PS 在线规划、共享日历锁和 DPU 就绪任务。右侧画本地基础控制和中央额外纠偏。取锁个例与代码出处见[组会图解](../1202组会汇报.md#41-卸载前后工作量到底去了哪里)。 | [PDF](10_workload_offload_architecture.pdf) · [SVG](10_workload_offload_architecture.svg) · [PNG](10_workload_offload_architecture.png) |
 | 11 排队机制时间轴 | 中文组会示意图。左边用 20 ms 发布与 36.66 ms 状态 RPC 解释跨周期等待；右边说明本地更新绕过 DPU，以及普通长推理如何挡住纠偏、最晚启动留位如何处理。 | [PDF](11_queue_mechanism_before_after.pdf) · [SVG](11_queue_mechanism_before_after.svg) · [PNG](11_queue_mechanism_before_after.png) |
+| 12 当前机载框架 | 从实验准备到闭环核验，标出 Windows 本地控制、Zynq PS 和 DPU 各自的工作。 | [PDF](12_onboard_framework_zh.pdf) · [SVG](12_onboard_framework_zh.svg) · [PNG](12_onboard_framework_zh.png) |
+| 13 当前在线调度 | 展开首窗需求判定、按序列选机、后台让位、DPU 交还与 AirSim 实际采用核验。 | [PDF](13_onboard_scheduler_zh.pdf) · [SVG](13_onboard_scheduler_zh.svg) · [PNG](13_onboard_scheduler_zh.png) |
 
 图 2 的两组子图来自不同的试验。左图有 12 个可比飞机三元组，每个点使用立即采用臂减纯机载臂的门边净空，显示原始差值。右图有 16 场，空窗阈值和过门结果沿用原试验。图 3 与图 4 用特定试次解释机制，汇总数字和适用条件见[工程框架](../工程Framework.md)和[研究发现与证据](../../controller_architecture_study/docs/Route-B论文研究发现与证据.md)。
 
@@ -39,4 +41,12 @@ python 'docs/论文配图/render_figures.py' --data 'docs/论文配图/figure_da
 
 ```powershell
 python 'docs/论文配图/workload_offload_figures.py' --output 'docs/论文配图'
+```
+
+### 当前机载框架怎样读
+
+图 12–13 对应三机连续后台队列原型。20 ms 是名义本地控制周期，0、125、250 ms 是中央纠偏机会，30 ms 是每窗采用目标。后台按试验设置单独生成并占用真实 DPU。图 13 各列从上往下读，右列底部说明各类失败后本地控制怎样继续。设备预算和飞控采用口径见[工程框架图解](../工程Framework.md#完整中文框架图)。
+
+```powershell
+python 'docs/论文配图/onboard_framework_figures.py' --output '.tmp/route_b_framework_figures'
 ```
