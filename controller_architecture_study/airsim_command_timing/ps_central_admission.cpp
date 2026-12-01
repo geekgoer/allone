@@ -51,7 +51,12 @@ struct Cell {
     Ns begin, release, end;
     int model;
 };
-struct Sample { std::uint64_t id; Ns stamp, adopted; f::Raw237 raw; };
+struct Sample {
+    std::uint64_t id;
+    Ns stamp, adopted;
+    f::Raw237 raw;
+    f::Vec3 position, velocity;
+};
 
 bool read_sample(rpc::client& rpc, const std::string& vehicle, std::uint64_t expected, Sample& sample) {
     const auto packet=Json::parse(rpc.call("falconFeatureRead",vehicle).as<std::string>());
@@ -66,7 +71,84 @@ bool read_sample(rpc::client& rpc, const std::string& vehicle, std::uint64_t exp
         sample.raw[i]=features.at(i).get<float>();
         require(std::isfinite(sample.raw[i]),"nonfinite RAW237");
     }
+    for (std::size_t i=0;i<3;++i) {
+        sample.position[i]=packet.at("position").at(i).get<double>();
+        sample.velocity[i]=packet.at("velocity").at(i).get<double>();
+    }
     return true;
+}
+
+// Decide with the two owners of the common reservation. The planner has
+// neither a fleet snapshot nor a dependency on aircraft outside that time.
+Json inspect_pair(rpc::client& rpc, bool adaptive, std::vector<Cell>& schedule,
+                  const std::array<std::string,3>& names,
+                  const std::array<std::uint64_t,3>& versions, const LinkClock& clock,
+                  const Json& gate, Ns origin) {
+    const Cell left=schedule[change_index], right=schedule[change_index+1];
+    const auto offset=[&](Ns t){return t-origin;};
+    until(left.begin-14*ms);
+    const Ns entered=now();
+    const double plane=gate.at("x_m").get<double>();
+    const double center=gate.at("y_m").get<double>();
+    const double budget=gate.at("projected_offset_trigger_m").get<double>();
+    const Ns lookahead=gate.at("response_lead_ms").get<int>()*ms;
+    std::array<Sample,2> evidence{};
+    std::array<Ns,2> due{};
+    std::array<double,2> risk{};
+    bool valid=true;
+    Json reads=Json::array(), assessments=Json::array();
+    for (std::size_t i=0;i<evidence.size();++i) {
+        const auto& name=names[i];
+        reads.push_back(name);
+        auto& sample=evidence[i];
+        if (!read_sample(rpc,name,versions[i],sample) || !sample.id ||
+            clock.latest(sample.stamp)>now() || now()-clock.earliest(sample.stamp)>freshness) {
+            valid=false;
+            continue;
+        }
+        const double dx=plane-sample.position[0];
+        const double seconds=dx/std::max(.25,sample.velocity[0]);
+        if (seconds>0. && seconds<=.55) {
+            risk[i]=std::abs(sample.position[1]+seconds*sample.velocity[1]-center);
+            due[i]=clock.earliest(sample.stamp)+Ns(seconds*1e9)-lookahead;
+        }
+        assessments.push_back({{"vehicle",name},{"applied_id",sample.id},{"position",sample.position},
+            {"velocity",sample.velocity},{"forecast_offset_m",risk[i]},
+            {"preview_due_ns",due[i] ? Json(offset(due[i])) : Json(nullptr)}});
+    }
+    const Ns checked=now();
+    const int who=risk[1]>risk[0] ? 1 : 0;
+    const bool called=valid && risk[who]>budget;
+    bool installed=false;
+    const char* reason=valid ? "below_trigger" : "missing_matching_packet";
+    if (called) {
+        reason=adaptive ? "timing_guard" : "fixed_policy";
+        const bool swap=who==1;
+        const Cell first{who,left.begin,left.begin+(swap ? 30 : 2)*ms,left.begin+56*ms,11};
+        const Cell second{1-who,first.end,swap ? first.end+3*ms : right.release,right.end,5};
+        const Ns first_bound=21*ms, second_bound=21*ms, successor_latency=15*ms;
+        const std::size_t successor=change_index+names.size();
+        const auto fits=[&](const Cell& job, Ns path) {
+            const auto& next=schedule[successor+std::size_t(job.vehicle)];
+            return job.release>=job.begin && job.release+path<=job.end &&
+                job.release+path<=clock.earliest(evidence[job.vehicle].adopted)+max_hold &&
+                next.release+successor_latency-job.release<=max_hold;
+        };
+        if (adaptive && checked<std::min(left.release,first.release) &&
+            fits(first,first_bound) && fits(second,second_bound) &&
+            first.release+first_bound<=due[who] && first.end<=second.begin &&
+            second.end==right.end) {
+            schedule[change_index]=first;
+            schedule[change_index+1]=second;
+            installed=true;
+            reason="installed";
+        }
+    }
+    return {{"installed",installed},{"triggered",called},{"reason",reason},
+        {"state_reads",reads},{"assessments",assessments},{"target",called ? Json(names[who]) : Json(nullptr)},
+        {"started_ns",offset(entered)},{"checked_ns",offset(checked)},
+        {"finished_ns",offset(now())},{"original_order",{names[left.vehicle],names[right.vehicle]}},
+        {"actual_order",{names[schedule[change_index].vehicle],names[schedule[change_index+1].vehicle]}}};
 }
 
 // Timing constants are experimental envelopes, in nanoseconds. The only
@@ -98,12 +180,14 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
     const Ns origin=now()+350*ms;
     const auto calibration=f::Calibration::from_json(spec.at("calibration"));
     const bool adaptive=spec.at("adaptive").get<bool>();
+    const bool joint=spec.count("preview_gate")!=0;
+    const int rounds=joint ? 7 : 4;
     const std::array<std::string,3> names{{"Drone1","Drone2","Drone3"}};
     for (const auto& name:names)
         require(rpc.call("falconFeatureInitialize",name,spec.at("layout").dump(),
                          std::uint64_t(clock.server_cutoff(origin-200*ms)),0.).as<bool>(),"initialization failed");
     std::vector<Cell> schedule;
-    for (int round=0;round<4;++round) for (int i=0;i<3;++i) {
+    for (int round=0;round<rounds;++round) for (int i=0;i<3;++i) {
         const Ns begin=origin+round*period+i*55*ms;
         schedule.push_back({i,begin,begin+18*ms,begin+52*ms,5});
     }
@@ -116,10 +200,13 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
     Json decisions=Json::array(), requests=Json::array();
     auto relative=[&](Ns t){return t-origin;};
     for (std::size_t index=0;index<schedule.size();++index) {
+        if (joint && index==change_index)
+            decisions.push_back(inspect_pair(rpc,adaptive,schedule,names,versions,clock,
+                                            spec.at("preview_gate"),origin));
         auto& cell=schedule[index];
         const auto& name=names[cell.vehicle];
         auto& version=versions[cell.vehicle];
-        if (adaptive && index==change_index) {
+        if (!joint && adaptive && index==change_index) {
             until(cell.begin-14*ms);
             const auto proposed=now();
             Sample paired{};
@@ -136,9 +223,10 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
         until(cell.release);
         const Ns input_limit=std::min(cell.end-10*ms,cell.release+22*ms);
         const auto id=std::uint64_t(index+1);
+        const auto& original=baseline[index/names.size()*names.size()+std::size_t(cell.vehicle)];
         Json row={{"index",index},{"vehicle",name},{"reserved_begin_ns",relative(cell.begin)},
                   {"reserved_end_ns",relative(cell.end)},{"release_ns",relative(cell.release)},
-                  {"original_release_ns",relative(baseline[index].release)},{"model",cell.model},
+                  {"original_release_ns",relative(original.release)},{"model",cell.model},
                   {"tag",id},{"previous_tag",version}};
         Sample sample{};
         while (now()<input_limit) {
@@ -157,6 +245,8 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
             version ? clock.earliest(last_adoption[cell.vehicle])+max_hold : cell.end});
         row["ready_ns"]=relative(ready);
         row["sample_server_ns"]=sample.stamp;
+        row["position"]=sample.position;
+        row["velocity"]=sample.velocity;
         row["cutoff_ns"]=relative(cutoff);
         if (ready+8*ms>=cutoff) {
             row["status"]="late_before_dpu"; requests.push_back(row); break;
@@ -193,6 +283,7 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
         last_adoption[cell.vehicle]=receipt.adopted;
         version=id;
         row["adopt_server_ns"]=receipt.adopted;
+        row["adopt_position"]=receipt.position;
         row["adoption_upper_ns"]=relative(clock.latest(receipt.adopted));
         row["receipt_ns"]=relative(now());
         row["status"]="adopted";
@@ -200,7 +291,7 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
     }
     const auto final_clock=calibrate(rpc);
     const bool clocks_consistent=std::max(clock.low,final_clock.low)<=std::min(clock.high,final_clock.high);
-    return {{"adaptive",adaptive},{"clock_consistent",clocks_consistent},
+    return {{"adaptive",adaptive},{"joint",joint},{"clock_consistent",clocks_consistent},
         {"clock_offset_ns",{clock.low,clock.high}},{"final_clock_offset_ns",{final_clock.low,final_clock.high}},
         {"requests",requests},{"decisions",decisions},{"dpu",dpu.identity()}};
 }
