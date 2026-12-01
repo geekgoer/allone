@@ -1,0 +1,229 @@
+// Three virtual aircraft, one physical DPU. A finite pilot for one local
+// release/model change with protected outside reservations.
+#include "features/features.hpp"
+#include "local_dpu.hpp"
+#include <rpc/client.h>
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <thread>
+#include <vector>
+
+namespace {
+using Json = nlohmann::json;
+using Clock = std::chrono::steady_clock;
+using Ns = std::int64_t;
+namespace f = psfeatures;
+constexpr Ns ms=1000000;
+constexpr Ns period=180*ms, max_hold=240*ms, freshness=36*ms;
+constexpr std::size_t change_index=6;
+
+Ns now() { return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count(); }
+void until(Ns time) { std::this_thread::sleep_until(Clock::time_point(std::chrono::nanoseconds(time))); }
+void require(bool ok, const char* reason) { if (!ok) throw std::runtime_error(reason); }
+
+// Bracket the Windows monotonic clock via RPC before flight. Keep an
+// additional 0.5 ms drift allowance across this sub-two-second run.
+struct LinkClock {
+    Ns low, high; // Windows minus PS
+    Ns earliest(Ns server) const { return server-high; }
+    Ns latest(Ns server) const { return server-low; }
+    Ns server_cutoff(Ns ps) const { return ps+low; }
+};
+LinkClock calibrate(rpc::client& rpc) {
+    LinkClock result{0,0};
+    for (int i=0;i<24;++i) {
+        const Ns start=now();
+        const Ns server=rpc.call("falconTraceClock").as<Ns>();
+        const Ns end=now();
+        result.low=i==0 ? server-end : std::max(result.low,server-end);
+        result.high=i==0 ? server-start : std::min(result.high,server-start);
+    }
+    require(result.low<=result.high && result.high-result.low<2*ms,"clock bracket too wide");
+    return {result.low-ms/2,result.high+ms/2};
+}
+
+struct Cell {
+    int vehicle;
+    Ns begin, release, end;
+    int model;
+};
+struct Sample { std::uint64_t id; Ns stamp, adopted; f::Raw237 raw; };
+
+bool read_sample(rpc::client& rpc, const std::string& vehicle, std::uint64_t expected, Sample& sample) {
+    const auto packet=Json::parse(rpc.call("falconFeatureRead",vehicle).as<std::string>());
+    if (packet.is_null() || packet.at("applied_id").get<std::uint64_t>()!=expected) return false;
+    require(packet.at("vehicle")==vehicle && packet.at("raw237").size()==237,"invalid RAW237 identity");
+    sample.id=expected;
+    sample.stamp=packet.at("sample_ns").get<Ns>();
+    sample.adopted=packet.at("adopted_ns").get<Ns>();
+    require(sample.stamp>=sample.adopted && (expected==0)==(sample.adopted==0),"invalid adoption stamp");
+    const auto& features=packet.at("raw237");
+    for (std::size_t i=0;i<sample.raw.size();++i) {
+        sample.raw[i]=features.at(i).get<float>();
+        require(std::isfinite(sample.raw[i]),"nonfinite RAW237");
+    }
+    return true;
+}
+
+// Timing constants are experimental envelopes, in nanoseconds. The only
+// candidate edits its own cell, so no outside reservation or version is read.
+struct Edit {
+    Cell base, alternative;
+    Ns prepare_budget=12*ms, compute_budget=5*ms, post_budget=12*ms;
+    Ns earliest_finish() const {
+        return alternative.release+prepare_budget+compute_budget+post_budget;
+    }
+    bool static_fit() const {
+        return alternative.vehicle==base.vehicle && alternative.begin==base.begin &&
+            alternative.end==base.end && alternative.release>=base.begin &&
+            earliest_finish()<=base.end;
+    }
+    bool install(Cell& live, const Sample& paired, std::uint64_t current, const LinkClock& clock,
+                 Ns time) const {
+        if (live.model!=base.model || live.release!=base.release || paired.id!=current || current==0 ||
+            time>=std::min(base.release,alternative.release) ||
+            clock.latest(paired.stamp)>time || time-clock.earliest(paired.stamp)>freshness ||
+            earliest_finish()>clock.earliest(paired.adopted)+max_hold) return false;
+        live=alternative;
+        return true;
+    }
+};
+
+Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
+    const auto clock=calibrate(rpc);
+    const Ns origin=now()+350*ms;
+    const auto calibration=f::Calibration::from_json(spec.at("calibration"));
+    const bool adaptive=spec.at("adaptive").get<bool>();
+    const std::array<std::string,3> names{{"Drone1","Drone2","Drone3"}};
+    for (const auto& name:names)
+        require(rpc.call("falconFeatureInitialize",name,spec.at("layout").dump(),
+                         std::uint64_t(clock.server_cutoff(origin-200*ms)),0.).as<bool>(),"initialization failed");
+    std::vector<Cell> schedule;
+    for (int round=0;round<4;++round) for (int i=0;i<3;++i) {
+        const Ns begin=origin+round*period+i*55*ms;
+        schedule.push_back({i,begin,begin+18*ms,begin+52*ms,5});
+    }
+    const auto baseline=schedule;
+    const Cell change=baseline[change_index];
+    const Edit edit{change,{change.vehicle,change.begin,change.begin+2*ms,change.end,11}};
+    require(edit.static_fit(),"precomputed configuration does not fit its reservation");
+    std::array<std::uint64_t,3> versions{};
+    std::array<Ns,3> last_adoption{};
+    Json decisions=Json::array(), requests=Json::array();
+    auto relative=[&](Ns t){return t-origin;};
+    for (std::size_t index=0;index<schedule.size();++index) {
+        auto& cell=schedule[index];
+        const auto& name=names[cell.vehicle];
+        auto& version=versions[cell.vehicle];
+        if (adaptive && index==change_index) {
+            until(cell.begin-14*ms);
+            const auto proposed=now();
+            Sample paired{};
+            const bool got=read_sample(rpc,name,version,paired);
+            const auto verify_start=now();
+            const bool installed=got && edit.install(cell,paired,version,clock,verify_start);
+            const auto finished=now();
+            decisions.push_back({{"installed",installed},{"version",version},{"matched",got},
+                {"started_ns",relative(proposed)},{"verified_ns",relative(verify_start)},
+                {"finished_ns",relative(finished)},{"verification_ns",finished-verify_start},
+                {"new_release_ns",relative(cell.release)},{"new_model",cell.model},
+                {"old_release_ns",relative(change.release)},{"sample_ns",paired.stamp}});
+        }
+        until(cell.release);
+        const Ns input_limit=std::min(cell.end-10*ms,cell.release+22*ms);
+        const auto id=std::uint64_t(index+1);
+        Json row={{"index",index},{"vehicle",name},{"reserved_begin_ns",relative(cell.begin)},
+                  {"reserved_end_ns",relative(cell.end)},{"release_ns",relative(cell.release)},
+                  {"original_release_ns",relative(baseline[index].release)},{"model",cell.model},
+                  {"tag",id},{"previous_tag",version}};
+        Sample sample{};
+        while (now()<input_limit) {
+            if (read_sample(rpc,name,version,sample) && clock.earliest(sample.stamp)>=cell.release &&
+                clock.latest(sample.stamp)<=now()) break;
+            until(now()+ms);
+        }
+        const auto ready=now();
+        if (ready>=input_limit || !sample.stamp || clock.earliest(sample.stamp)<cell.release ||
+            clock.latest(sample.stamp)>ready) {
+            row["status"]="missing_or_late_sample"; requests.push_back(row); break;
+        }
+        // Deadline covers the reserved cell, sample age and the command already
+        // being held. max_hold is a pilot cap, not a plant certificate.
+        const auto cutoff=std::min({cell.end,clock.earliest(sample.stamp)+freshness,
+            version ? clock.earliest(last_adoption[cell.vehicle])+max_hold : cell.end});
+        row["ready_ns"]=relative(ready);
+        row["sample_server_ns"]=sample.stamp;
+        row["cutoff_ns"]=relative(cutoff);
+        if (ready+8*ms>=cutoff) {
+            row["status"]="late_before_dpu"; requests.push_back(row); break;
+        }
+        const auto output=dpu.infer(cell.model,sample.raw);
+        const auto dpu_done=now();
+        row["dpu_start_ns"]=relative(ready);
+        row["dpu_done_ns"]=relative(dpu_done);
+        row["dpu_reported_us"]=output.end_us-output.start_us;
+        row["dpu_status"]=output.status;
+        if (output.status!=0 || dpu_done>=cutoff) {
+            row["rejected_channels"]=output.rejected_channels;
+            row["status"]="inference_rejected_or_late"; requests.push_back(row); break;
+        }
+        f::Control physical;
+        for (std::size_t k=0;k<physical.size();++k) physical[k]=output.output[k];
+        const auto u=f::native_rpc_command(f::prepare_live_command(physical,calibration));
+        row["physical_output"]=physical;
+        row["command_wire"]={u.roll_rate,u.pitch_rate,u.yaw_rate,u.throttle};
+        const auto accepted=rpc.call("falconFeatureCommand",name,id,version,
+            std::uint64_t(clock.server_cutoff(cutoff)),static_cast<float>(u.roll_rate),
+            static_cast<float>(u.pitch_rate),static_cast<float>(u.yaw_rate),
+            static_cast<float>(u.throttle)).as<bool>();
+        row["receiver_accepted"]=accepted;
+        Sample receipt{};
+        while (accepted && now()<cutoff) {
+            if (read_sample(rpc,name,id,receipt)) break;
+            until(now()+ms);
+        }
+        if (!receipt.adopted || receipt.adopted<sample.stamp || clock.latest(receipt.adopted)>cutoff ||
+            now()>cell.end) {
+            row["status"]="missing_or_late_adoption"; requests.push_back(row); break;
+        }
+        last_adoption[cell.vehicle]=receipt.adopted;
+        version=id;
+        row["adopt_server_ns"]=receipt.adopted;
+        row["adoption_upper_ns"]=relative(clock.latest(receipt.adopted));
+        row["receipt_ns"]=relative(now());
+        row["status"]="adopted";
+        requests.push_back(row);
+    }
+    const auto final_clock=calibrate(rpc);
+    const bool clocks_consistent=std::max(clock.low,final_clock.low)<=std::min(clock.high,final_clock.high);
+    return {{"adaptive",adaptive},{"clock_consistent",clocks_consistent},
+        {"clock_offset_ns",{clock.low,clock.high}},{"final_clock_offset_ns",{final_clock.low,final_clock.high}},
+        {"requests",requests},{"decisions",decisions},{"dpu",dpu.identity()}};
+}
+} // namespace
+
+int main(int argc,char** argv) {
+    try {
+        require(argc==4,"ps_central_admission HOST PORT SPEC");
+        std::ifstream input(argv[3]);
+        Json spec; input >> spec;
+        const int port=std::stoi(argv[2]);
+        require(port>1023 && port<=65535 && port!=41451,"use a dedicated Blocks endpoint");
+        rpc::client rpc(argv[1],static_cast<std::uint16_t>(port));
+        rpc.set_timeout(50);
+        psdpu::LocalDpu dpu("main18_plain_mlp_h2_w128_seed0,main18_plain_mlp_h4_w1024_seed0");
+        require(dpu.identity().at("wire_tag_hex")=="9253dd1fc87f8d7f","wrong resident model release");
+        std::cout << "{\"ready\":true}" << std::endl;
+        std::string go;
+        require(bool(std::getline(std::cin,go)) && go=="GO","missing GO from simulator driver");
+        std::cout << run(rpc,spec,dpu).dump() << std::endl;
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "CENTRAL_ADMISSION: " << error.what() << '\n';
+        return 1;
+    }
+}
