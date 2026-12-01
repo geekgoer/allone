@@ -181,7 +181,23 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
     const auto calibration=f::Calibration::from_json(spec.at("calibration"));
     const bool adaptive=spec.at("adaptive").get<bool>();
     const bool joint=spec.count("preview_gate")!=0;
-    const int rounds=joint ? 7 : 4;
+    const bool timing=spec.count("timing_intervention")!=0;
+    const auto intervention=timing ? spec.at("timing_intervention") : Json(nullptr);
+    const int intervention_round=timing ? intervention.at("round").get<int>() : -1;
+    const int delay_ms=timing ? intervention.at("delay_ms").get<int>() : 0;
+    require(!timing || (!joint && !adaptive && (intervention_round==1 || intervention_round==2) &&
+            (delay_ms==0 || delay_ms==40)),"invalid timing intervention");
+    f::Raw237 fixed_input{};
+    const bool freeze=timing && intervention.count("raw237");
+    if (freeze) {
+        const auto& input=intervention.at("raw237");
+        require(input.is_array() && input.size()==fixed_input.size(),"invalid frozen RAW237");
+        for (std::size_t i=0;i<fixed_input.size();++i) {
+            fixed_input[i]=input.at(i).get<float>();
+            require(std::isfinite(fixed_input[i]),"nonfinite frozen RAW237");
+        }
+    }
+    const int rounds=joint || timing ? 7 : 4;
     const std::array<std::string,3> names{{"Drone1","Drone2","Drone3"}};
     for (const auto& name:names)
         require(rpc.call("falconFeatureInitialize",name,spec.at("layout").dump(),
@@ -189,7 +205,15 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
     std::vector<Cell> schedule;
     for (int round=0;round<rounds;++round) for (int i=0;i<3;++i) {
         const Ns begin=origin+round*period+i*55*ms;
-        schedule.push_back({i,begin,begin+18*ms,begin+52*ms,5});
+        if (round==intervention_round && i==1) {
+            // Same extended reservation in both arms. Only the moment
+            // of sending one already computed DPU result is randomized.
+            schedule.push_back({i,begin,begin+2*ms,begin+67*ms,5});
+        } else if (round==intervention_round && i==2) {
+            schedule.push_back({i,begin+14*ms,begin+28*ms,begin+65*ms,5});
+        } else {
+            schedule.push_back({i,begin,begin+18*ms,begin+52*ms,5});
+        }
     }
     const auto baseline=schedule;
     const Cell change=baseline[change_index];
@@ -224,6 +248,7 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
         const Ns input_limit=std::min(cell.end-10*ms,cell.release+22*ms);
         const auto id=std::uint64_t(index+1);
         const auto& original=baseline[index/names.size()*names.size()+std::size_t(cell.vehicle)];
+        const bool delayed_slot=timing && int(index/names.size())==intervention_round && cell.vehicle==1;
         Json row={{"index",index},{"vehicle",name},{"reserved_begin_ns",relative(cell.begin)},
                   {"reserved_end_ns",relative(cell.end)},{"release_ns",relative(cell.release)},
                   {"original_release_ns",relative(original.release)},{"model",cell.model},
@@ -241,7 +266,8 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
         }
         // Deadline covers the reserved cell, sample age and the command already
         // being held. max_hold is a pilot cap, not a plant certificate.
-        const auto cutoff=std::min({cell.end,clock.earliest(sample.stamp)+freshness,
+        const auto freshness_limit=delayed_slot ? 70*ms : freshness;
+        const auto cutoff=std::min({cell.end,clock.earliest(sample.stamp)+freshness_limit,
             version ? clock.earliest(last_adoption[cell.vehicle])+max_hold : cell.end});
         row["ready_ns"]=relative(ready);
         row["sample_server_ns"]=sample.stamp;
@@ -251,12 +277,15 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
         if (ready+8*ms>=cutoff) {
             row["status"]="late_before_dpu"; requests.push_back(row); break;
         }
-        const auto output=dpu.infer(cell.model,sample.raw);
+        const auto& input=delayed_slot && freeze ? fixed_input : sample.raw;
+        const auto output=dpu.infer(cell.model,input);
         const auto dpu_done=now();
         row["dpu_start_ns"]=relative(ready);
         row["dpu_done_ns"]=relative(dpu_done);
         row["dpu_reported_us"]=output.end_us-output.start_us;
         row["dpu_status"]=output.status;
+        if (delayed_slot)
+            row["timing_intervention"]={{"delay_ms",delay_ms},{"raw237",input},{"frozen",freeze}};
         if (output.status!=0 || dpu_done>=cutoff) {
             row["rejected_channels"]=output.rejected_channels;
             row["status"]="inference_rejected_or_late"; requests.push_back(row); break;
@@ -266,6 +295,11 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
         const auto u=f::native_rpc_command(f::prepare_live_command(physical,calibration));
         row["physical_output"]=physical;
         row["command_wire"]={u.roll_rate,u.pitch_rate,u.yaw_rate,u.throttle};
+        if (delayed_slot) until(dpu_done+delay_ms*ms);
+        row["command_send_ns"]=relative(now());
+        if (now()>=cutoff) {
+            row["status"]="late_after_intervention"; requests.push_back(row); break;
+        }
         const auto accepted=rpc.call("falconFeatureCommand",name,id,version,
             std::uint64_t(clock.server_cutoff(cutoff)),static_cast<float>(u.roll_rate),
             static_cast<float>(u.pitch_rate),static_cast<float>(u.yaw_rate),
@@ -291,7 +325,7 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
     }
     const auto final_clock=calibrate(rpc);
     const bool clocks_consistent=std::max(clock.low,final_clock.low)<=std::min(clock.high,final_clock.high);
-    return {{"adaptive",adaptive},{"joint",joint},{"clock_consistent",clocks_consistent},
+    return {{"adaptive",adaptive},{"joint",joint},{"timing",timing},{"clock_consistent",clocks_consistent},
         {"clock_offset_ns",{clock.low,clock.high}},{"final_clock_offset_ns",{final_clock.low,final_clock.high}},
         {"requests",requests},{"decisions",decisions},{"dpu",dpu.identity()}};
 }
@@ -310,7 +344,9 @@ int main(int argc,char** argv) {
         require(dpu.identity().at("wire_tag_hex")=="9253dd1fc87f8d7f","wrong resident model release");
         std::cout << "{\"ready\":true}" << std::endl;
         std::string go;
-        require(bool(std::getline(std::cin,go)) && go=="GO","missing GO from simulator driver");
+        require(bool(std::getline(std::cin,go)) && (go=="GO" || go.compare(0,3,"GO ")==0),
+                "missing GO from simulator driver");
+        if (go.size()>3) spec["timing_intervention"]=Json::parse(go.substr(3));
         std::cout << run(rpc,spec,dpu).dump() << std::endl;
         return 0;
     } catch (const std::exception& error) {
