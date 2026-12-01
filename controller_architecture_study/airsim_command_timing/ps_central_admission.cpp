@@ -3,6 +3,7 @@
 #include "features/features.hpp"
 #include "local_dpu.hpp"
 #include <rpc/client.h>
+#include <rpc/rpc_error.h>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -56,10 +57,16 @@ struct Sample {
     Ns stamp, adopted;
     f::Raw237 raw;
     f::Vec3 position, velocity;
+    f::Quat quaternion;
 };
 
 bool read_sample(rpc::client& rpc, const std::string& vehicle, std::uint64_t expected, Sample& sample) {
-    const auto packet=Json::parse(rpc.call("falconFeatureRead",vehicle).as<std::string>());
+    Json packet;
+    try {
+        packet=Json::parse(rpc.call("falconFeatureRead",vehicle).as<std::string>());
+    } catch (const rpc::timeout&) {
+        return false; // Caller records an expired sample or missing adoption.
+    }
     if (packet.is_null() || packet.at("applied_id").get<std::uint64_t>()!=expected) return false;
     require(packet.at("vehicle")==vehicle && packet.at("raw237").size()==237,"invalid RAW237 identity");
     sample.id=expected;
@@ -75,6 +82,7 @@ bool read_sample(rpc::client& rpc, const std::string& vehicle, std::uint64_t exp
         sample.position[i]=packet.at("position").at(i).get<double>();
         sample.velocity[i]=packet.at("velocity").at(i).get<double>();
     }
+    for (std::size_t i=0;i<4;++i) sample.quaternion[i]=packet.at("quaternion").at(i).get<double>();
     return true;
 }
 
@@ -177,11 +185,18 @@ struct Edit {
 
 Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
     const auto clock=calibrate(rpc);
-    const Ns origin=now()+350*ms;
+    const bool study=spec.count("single_study")!=0;
+    const Ns origin=now()+(study ? 110 : 350)*ms;
     const auto calibration=f::Calibration::from_json(spec.at("calibration"));
     const bool adaptive=spec.at("adaptive").get<bool>();
     const bool joint=spec.count("preview_gate")!=0;
     const bool timing=spec.count("timing_intervention")!=0;
+    require(!study || (!adaptive && !joint && !timing),"single study cannot change the fleet plan");
+    const auto study_config=study ? spec.at("single_study") : Json(nullptr);
+    const int period_ms=study ? study_config.at("period_ms").get<int>() : 180;
+    const int study_model=study ? study_config.at("model").get<int>() : 5;
+    require(!study || ((period_ms==135 || period_ms==180 || period_ms==216) && (study_model==5 || study_model==11)),
+            "invalid single-aircraft study arm");
     const auto intervention=timing ? spec.at("timing_intervention") : Json(nullptr);
     const int intervention_round=timing ? intervention.at("round").get<int>() : -1;
     const int delay_ms=timing ? intervention.at("delay_ms").get<int>() : 0;
@@ -199,11 +214,21 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
     }
     const int rounds=joint || timing ? 7 : 4;
     const std::array<std::string,3> names{{"Drone1","Drone2","Drone3"}};
-    for (const auto& name:names)
-        require(rpc.call("falconFeatureInitialize",name,spec.at("layout").dump(),
-                         std::uint64_t(clock.server_cutoff(origin-200*ms)),0.).as<bool>(),"initialization failed");
+    for (std::size_t i=0;i<(study ? 1u : names.size());++i)
+        require(rpc.call("falconFeatureInitialize",names[i],
+                         (study ? study_config.at("layout") : spec.at("layout")).dump(),
+                         std::uint64_t(clock.server_cutoff(study ? origin : origin-200*ms)),
+                         study ? study_config.at("reference_start_s").get<double>() : 0.).as<bool>(),
+                "initialization failed");
     std::vector<Cell> schedule;
-    for (int round=0;round<rounds;++round) for (int i=0;i<3;++i) {
+    if (study) {
+        // Both arms return to the same calendar at 540 ms. The fast arm
+        // contributes four consecutive 135 ms intervals inside that window.
+        for (Ns t=0;t<=1440*ms;t+=(t<540*ms || period_ms==216 ? period_ms*ms : period)) {
+            const Ns release=origin+t;
+            schedule.push_back({0,release,release,release+45*ms,study_model});
+        }
+    } else for (int round=0;round<rounds;++round) for (int i=0;i<3;++i) {
         const Ns begin=origin+round*period+i*55*ms;
         if (round==intervention_round && i==1) {
             // Same extended reservation in both arms. Only the moment
@@ -247,7 +272,7 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
         until(cell.release);
         const Ns input_limit=std::min(cell.end-10*ms,cell.release+22*ms);
         const auto id=std::uint64_t(index+1);
-        const auto& original=baseline[index/names.size()*names.size()+std::size_t(cell.vehicle)];
+        const auto& original=baseline[study ? index : index/names.size()*names.size()+std::size_t(cell.vehicle)];
         const bool delayed_slot=timing && int(index/names.size())==intervention_round && cell.vehicle==1;
         Json row={{"index",index},{"vehicle",name},{"reserved_begin_ns",relative(cell.begin)},
                   {"reserved_end_ns",relative(cell.end)},{"release_ns",relative(cell.release)},
@@ -273,6 +298,7 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
         row["sample_server_ns"]=sample.stamp;
         row["position"]=sample.position;
         row["velocity"]=sample.velocity;
+        if (study) row["quaternion"]=sample.quaternion;
         row["cutoff_ns"]=relative(cutoff);
         if (ready+8*ms>=cutoff) {
             row["status"]="late_before_dpu"; requests.push_back(row); break;
@@ -283,6 +309,7 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
         row["dpu_start_ns"]=relative(ready);
         row["dpu_done_ns"]=relative(dpu_done);
         row["dpu_reported_us"]=output.end_us-output.start_us;
+        if (study) row["dpu_run_us"]=output.run_end_us-output.run_start_us;
         row["dpu_status"]=output.status;
         if (delayed_slot)
             row["timing_intervention"]={{"delay_ms",delay_ms},{"raw237",input},{"frozen",freeze}};
@@ -296,6 +323,9 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
         row["physical_output"]=physical;
         row["command_wire"]={u.roll_rate,u.pitch_rate,u.yaw_rate,u.throttle};
         if (delayed_slot) until(dpu_done+delay_ms*ms);
+        // Identical command-send target for both model sizes. Start looking
+        // for a fresh input at the same release in both arms.
+        if (study) until(cell.release+20*ms);
         row["command_send_ns"]=relative(now());
         if (now()>=cutoff) {
             row["status"]="late_after_intervention"; requests.push_back(row); break;
@@ -323,6 +353,7 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
         row["status"]="adopted";
         requests.push_back(row);
     }
+    if (study) until(origin+1440*ms);
     const auto final_clock=calibrate(rpc);
     const bool clocks_consistent=std::max(clock.low,final_clock.low)<=std::min(clock.high,final_clock.high);
     return {{"adaptive",adaptive},{"joint",joint},{"timing",timing},{"clock_consistent",clocks_consistent},
@@ -346,7 +377,9 @@ int main(int argc,char** argv) {
         std::string go;
         require(bool(std::getline(std::cin,go)) && (go=="GO" || go.compare(0,3,"GO ")==0),
                 "missing GO from simulator driver");
-        if (go.size()>3) spec["timing_intervention"]=Json::parse(go.substr(3));
+        if (go.compare(0,9,"GO STUDY ")==0)
+            spec["single_study"]=Json::parse(go.substr(9));
+        else if (go.size()>3) spec["timing_intervention"]=Json::parse(go.substr(3));
         std::cout << run(rpc,spec,dpu).dump() << std::endl;
         return 0;
     } catch (const std::exception& error) {
