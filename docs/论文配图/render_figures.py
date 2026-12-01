@@ -13,6 +13,7 @@ import matplotlib.pyplot as plt
 from matplotlib.patches import FancyArrowPatch, FancyBboxPatch
 
 import extended_figures
+from workload_offload_figures import setup_font
 
 
 INK, MUTED, EDGE = '#15263D', '#4F647C', '#CAD6E1'
@@ -113,34 +114,54 @@ def demand(data):
 
 
 def sequences(data):
+    with plt.rc_context():
+        setup_font()
+        return sequence_figure(data)
+
+
+def sequence_figure(data):
     fig, ax = plt.subplots(figsize=(10.1,4.45),layout='constrained')
-    frame(ax,(0,14.5),(0,6.6))
+    frame(ax,(0,15.6),(0,7.1))
     colors = {'A':BLUE,'B':RUST,'C':TEAL}
-    ax.text(6.23,6.30,'DPU opportunities',ha='center',color=MUTED,weight='bold')
-    for x,t in zip((4.35,6.20,8.05),(0,125,250)):
-        ax.text(x,5.89,f'{t} ms',ha='center',fontsize=9,color=MUTED)
-    ax.text(10.45,6.04,'Gate outcome',ha='center',color=MUTED,weight='bold')
-    for x,v in zip((9.68,10.44,11.19),('A','B','C')):
-        ax.text(x,5.71,v,ha='center',weight='bold',color=colors[v])
-    ax.text(13.15,6.04,'Aircraft passed',ha='center',color=MUTED,weight='bold')
-    rows = [(4.8,'EDF with reservation',data['sequence']['soft_last']['edf_latest']),
-            (3.75,'Sequence with reservation',data['sequence']['soft_last']['complete_latest']),
-            (1.95,'Fixed table with reservation',data['sequence']['relaxed_a']['static_latest']),
-            (.91,'Online with reservation',data['sequence']['relaxed_a']['complete_latest'])]
-    ax.text(.32,5.55,'A and B each need two corrections',color=INK,weight='bold')
-    ax.text(.32,2.69,'A can fly on its onboard controller',color=INK,weight='bold')
-    for y,label,row in rows:
-        ax.hlines(y-.49,.28,14.05,color=EDGE,lw=.65)
-        ax.text(.36,y,label,va='center',fontsize=9,color=INK)
-        ax.plot([4.35,8.05],[y,y],color=EDGE,lw=1.9)
-        for x,v in zip((4.35,6.20,8.05),row['adopted']):
-            ax.scatter(x,y,color=colors[v],s=490,zorder=3)
-            ax.text(x,y,v,ha='center',va='center',color='white',weight='bold')
-        for x,v in zip((9.68,10.44,11.19),('A','B','C')):
-            passed = row['passed'][v]
-            ax.scatter(x,y,marker='o' if passed else 'x',s=58,linewidths=1.7,color=TEAL if passed else RUST)
-        ax.text(13.15,y,str(sum(row['passed'].values()))+' / 3',ha='center',va='center',weight='bold',color=INK)
-    ax.text(.36,.07,'Observed closed-loop sequences  ·  circle: passed  ·  cross: contact',color=MUTED,fontsize=8.5)
+    opportunities = (5.32, 7.02, 8.72)
+    outcomes = (10.32, 11.55, 12.78)
+    ax.text(7.02,6.85,'三个中央纠偏机会',ha='center',color=MUTED,weight='bold',fontsize=11)
+    for x, t in zip(opportunities, (0, 125, 250)):
+        ax.text(x,6.35,f'{t} 毫秒',ha='center',color=MUTED,fontsize=10)
+    ax.text(11.55,6.85,'逐机过门结果',ha='center',color=MUTED,weight='bold',fontsize=11)
+    for x, v in zip(outcomes, 'ABC'):
+        ax.text(x,6.35,v,ha='center',weight='bold',color=colors[v],fontsize=10)
+    ax.text(14.45,6.35,'过门数',ha='center',color=MUTED,weight='bold',fontsize=10)
+
+    sequence = data['sequence']
+    panels = (
+        (5.81, '上半图　三架均受横向扰动', 'A、B 各需两条，C 需一条',
+         ((4.68, '最早期限优先', '先处理最早到期的一条', sequence['soft_last']['edf_latest']),
+          (3.83, '成组派发', '先看谁能收齐所需命令', sequence['soft_last']['complete_latest']))),
+        (2.97, '下半图　仅撤掉 A 的横向扰动', 'A 靠本地控制即可过门，B、C 仍受扰',
+         ((1.85, '沿用原受扰场景的固定表', '前两次照表给 A', sequence['relaxed_a']['static_latest']),
+          (1.00, '按实时状态在线选机', '在线按期限派发也选同一顺序', sequence['relaxed_a']['complete_latest']))),
+    )
+    for y, title, detail, rows in panels:
+        ax.axhspan(y-.29,y+.29,xmin=.017,xmax=.976,facecolor=LIGHT)
+        ax.text(.44,y,title,color=INK,va='center',weight='bold',fontsize=11)
+        ax.text(6.3,y,detail,color=INK,va='center',fontsize=10)
+        for row_y, label, note, row in rows:
+            ax.hlines(row_y-.43,.28,15.21,color=EDGE,lw=.65)
+            ax.text(.44,row_y+.15,label,va='center',weight='bold',fontsize=10,color=INK)
+            ax.text(.44,row_y-.18,note,va='center',fontsize=8.2,color=MUTED)
+            ax.plot([opportunities[0],opportunities[-1]],[row_y,row_y],color=EDGE,lw=1.6)
+            for x, v in zip(opportunities,row['adopted']):
+                ax.scatter(x,row_y,color=colors[v],s=315,zorder=3)
+                ax.text(x,row_y,v,ha='center',va='center',color='white',weight='bold',fontsize=10,zorder=4)
+            for x, v in zip(outcomes,'ABC'):
+                passed = row['passed'][v]
+                ax.text(x,row_y,'过门' if passed else '碰门',ha='center',va='center',
+                        color=TEAL if passed else RUST,fontsize=9.5)
+            total = sum(row['passed'].values())
+            ax.text(14.45,row_y,f'{total} / 3',ha='center',va='center',weight='bold',color=INK,fontsize=12)
+    ax.text(.44,.22,'带字母的圆圈表示飞控按时采用的命令。四行均给纠偏留位，使用同一个 11 号纠偏模型。',
+            color=MUTED,va='center',fontsize=8.4)
     return fig
 
 

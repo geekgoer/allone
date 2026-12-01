@@ -28,320 +28,310 @@ z
 " style="fill: #ffffff"/>
   </g>
   <g id="axes_1">
-   <g id="PathCollection_1">
-    <defs>
-     <path id="m1bf2fe4b80" d="M 0 3.807887
-C 1.009863 3.807887 1.978501 3.406664 2.692582 2.692582
-C 3.406664 1.978501 3.807887 1.009863 3.807887 0
-C 3.807887 -1.009863 3.406664 -1.978501 2.692582 -2.692582
-C 1.978501 -3.406664 1.009863 -3.807887 0 -3.807887
-C -1.009863 -3.807887 -1.978501 -3.406664 -2.692582 -2.692582
-C -3.406664 -1.978501 -3.807887 -1.009863 -3.807887 0
-C -3.807887 1.009863 -3.406664 1.978501 -2.692582 2.692582
-C -1.978501 3.406664 -1.009863 3.807887 0 3.807887
+   <g id="patch_2">
+    <path d="M 15.260632 72.965204
+L 15.260632 47.281863
+L 706.890972 47.281863
+L 706.890972 72.965204
 z
-" style="stroke: #087467; stroke-width: 1.7"/>
-    </defs>
-    <g clip-path="url(#p3e20f59708)">
-     <use xlink:href="#m1bf2fe4b80" x="484.463092" y="88.745564" style="fill: #087467; stroke: #087467; stroke-width: 1.7"/>
-    </g>
+" clip-path="url(#p3e20f59708)" style="fill: #e8eff4"/>
    </g>
-   <g id="PathCollection_2">
-    <defs>
-     <path id="m4df97507bf" d="M -3.807887 3.807887
-L 3.807887 -3.807887
-M -3.807887 -3.807887
-L 3.807887 3.807887
-" style="stroke: #a24425; stroke-width: 1.7"/>
-    </defs>
-    <g clip-path="url(#p3e20f59708)">
-     <use xlink:href="#m4df97507bf" x="522.263894" y="88.745564" style="fill: #a24425; stroke: #a24425; stroke-width: 1.7"/>
-    </g>
-   </g>
-   <g id="PathCollection_3">
-    <g clip-path="url(#p3e20f59708)">
-     <use xlink:href="#m4df97507bf" x="559.567318" y="88.745564" style="fill: #a24425; stroke: #a24425; stroke-width: 1.7"/>
-    </g>
-   </g>
-   <g id="PathCollection_4">
-    <g clip-path="url(#p3e20f59708)">
-     <use xlink:href="#m1bf2fe4b80" x="484.463092" y="138.763669" style="fill: #087467; stroke: #087467; stroke-width: 1.7"/>
-    </g>
-   </g>
-   <g id="PathCollection_5">
-    <g clip-path="url(#p3e20f59708)">
-     <use xlink:href="#m4df97507bf" x="522.263894" y="138.763669" style="fill: #a24425; stroke: #a24425; stroke-width: 1.7"/>
-    </g>
-   </g>
-   <g id="PathCollection_6">
-    <g clip-path="url(#p3e20f59708)">
-     <use xlink:href="#m1bf2fe4b80" x="559.567318" y="138.763669" style="fill: #087467; stroke: #087467; stroke-width: 1.7"/>
-    </g>
-   </g>
-   <g id="PathCollection_7">
-    <g clip-path="url(#p3e20f59708)">
-     <use xlink:href="#m1bf2fe4b80" x="484.463092" y="224.508993" style="fill: #087467; stroke: #087467; stroke-width: 1.7"/>
-    </g>
-   </g>
-   <g id="PathCollection_8">
-    <g clip-path="url(#p3e20f59708)">
-     <use xlink:href="#m4df97507bf" x="522.263894" y="224.508993" style="fill: #a24425; stroke: #a24425; stroke-width: 1.7"/>
-    </g>
-   </g>
-   <g id="PathCollection_9">
-    <g clip-path="url(#p3e20f59708)">
-     <use xlink:href="#m1bf2fe4b80" x="559.567318" y="224.508993" style="fill: #087467; stroke: #087467; stroke-width: 1.7"/>
-    </g>
-   </g>
-   <g id="PathCollection_10">
-    <g clip-path="url(#p3e20f59708)">
-     <use xlink:href="#m1bf2fe4b80" x="484.463092" y="274.050735" style="fill: #087467; stroke: #087467; stroke-width: 1.7"/>
-    </g>
-   </g>
-   <g id="PathCollection_11">
-    <g clip-path="url(#p3e20f59708)">
-     <use xlink:href="#m1bf2fe4b80" x="522.263894" y="274.050735" style="fill: #087467; stroke: #087467; stroke-width: 1.7"/>
-    </g>
-   </g>
-   <g id="PathCollection_12">
-    <g clip-path="url(#p3e20f59708)">
-     <use xlink:href="#m1bf2fe4b80" x="559.567318" y="274.050735" style="fill: #087467; stroke: #087467; stroke-width: 1.7"/>
-    </g>
+   <g id="patch_3">
+    <path d="M 15.260632 198.725012
+L 15.260632 173.041671
+L 706.890972 173.041671
+L 706.890972 198.725012
+z
+" clip-path="url(#p3e20f59708)" style="fill: #e8eff4"/>
    </g>
    <g id="LineCollection_1">
-    <path d="M 16.926851 112.087346
-L 701.817706 112.087346
+    <path d="M 15.944847 129.202864
+L 706.169772 129.202864
 " clip-path="url(#p3e20f59708)" style="fill: none; stroke: #cad6e1; stroke-width: 0.65"/>
    </g>
    <g id="line2d_1">
-    <path d="M 219.360096 88.745564
-L 403.390318 88.745564
-" clip-path="url(#p3e20f59708)" style="fill: none; stroke: #cad6e1; stroke-width: 1.9; stroke-linecap: square"/>
+    <path d="M 248.947769 110.161767
+L 406.132279 110.161767
+" clip-path="url(#p3e20f59708)" style="fill: none; stroke: #cad6e1; stroke-width: 1.6; stroke-linecap: square"/>
    </g>
    <g id="LineCollection_2">
-    <path d="M 16.926851 162.105452
-L 701.817706 162.105452
+    <path d="M 15.944847 166.842243
+L 706.169772 166.842243
 " clip-path="url(#p3e20f59708)" style="fill: none; stroke: #cad6e1; stroke-width: 0.65"/>
    </g>
    <g id="line2d_2">
-    <path d="M 219.360096 138.763669
-L 403.390318 138.763669
-" clip-path="url(#p3e20f59708)" style="fill: none; stroke: #cad6e1; stroke-width: 1.9; stroke-linecap: square"/>
+    <path d="M 248.947769 147.801146
+L 406.132279 147.801146
+" clip-path="url(#p3e20f59708)" style="fill: none; stroke: #cad6e1; stroke-width: 1.6; stroke-linecap: square"/>
    </g>
    <g id="LineCollection_3">
-    <path d="M 16.926851 247.850775
-L 701.817706 247.850775
+    <path d="M 15.944847 254.519856
+L 706.169772 254.519856
 " clip-path="url(#p3e20f59708)" style="fill: none; stroke: #cad6e1; stroke-width: 0.65"/>
    </g>
    <g id="line2d_3">
-    <path d="M 219.360096 224.508993
-L 403.390318 224.508993
-" clip-path="url(#p3e20f59708)" style="fill: none; stroke: #cad6e1; stroke-width: 1.9; stroke-linecap: square"/>
+    <path d="M 248.947769 235.478758
+L 406.132279 235.478758
+" clip-path="url(#p3e20f59708)" style="fill: none; stroke: #cad6e1; stroke-width: 1.6; stroke-linecap: square"/>
    </g>
    <g id="LineCollection_4">
-    <path d="M 16.926851 297.392518
-L 701.817706 297.392518
+    <path d="M 15.944847 292.159235
+L 706.169772 292.159235
 " clip-path="url(#p3e20f59708)" style="fill: none; stroke: #cad6e1; stroke-width: 0.65"/>
    </g>
    <g id="line2d_4">
-    <path d="M 219.360096 274.050735
-L 403.390318 274.050735
-" clip-path="url(#p3e20f59708)" style="fill: none; stroke: #cad6e1; stroke-width: 1.9; stroke-linecap: square"/>
+    <path d="M 248.947769 273.118137
+L 406.132279 273.118137
+" clip-path="url(#p3e20f59708)" style="fill: none; stroke: #cad6e1; stroke-width: 1.6; stroke-linecap: square"/>
    </g>
    <g id="text_1">
-    <text style="fill: #4f647c; font: 700 9.4px 'DejaVu Sans'; text-anchor: middle" x="312.867344" y="17.291127" transform="rotate(-0 312.867344 17.291127)">DPU opportunities</text>
+    <text style="fill: #4f647c; font: 700 11px 'Microsoft YaHei'; text-anchor: middle" x="327.540024" y="14.070646" transform="rotate(-0 327.540024 14.070646)">三个中央纠偏机会</text>
    </g>
    <g id="text_2">
-    <text style="fill: #4f647c; font: 9px 'DejaVu Sans'; text-anchor: middle" x="219.360096" y="36.822007" transform="rotate(-0 219.360096 36.822007)">0 ms</text>
+    <text style="fill: #4f647c; font: 10px 'Microsoft YaHei'; text-anchor: middle" x="248.947769" y="36.211457" transform="rotate(-0 248.947769 36.211457)">0 毫秒</text>
    </g>
    <g id="text_3">
-    <text style="fill: #4f647c; font: 9px 'DejaVu Sans'; text-anchor: middle" x="311.375207" y="36.822007" transform="rotate(-0 311.375207 36.822007)">125 ms</text>
+    <text style="fill: #4f647c; font: 10px 'Microsoft YaHei'; text-anchor: middle" x="327.540024" y="36.211457" transform="rotate(-0 327.540024 36.211457)">125 毫秒</text>
    </g>
    <g id="text_4">
-    <text style="fill: #4f647c; font: 9px 'DejaVu Sans'; text-anchor: middle" x="403.390318" y="36.822007" transform="rotate(-0 403.390318 36.822007)">250 ms</text>
+    <text style="fill: #4f647c; font: 10px 'Microsoft YaHei'; text-anchor: middle" x="406.132279" y="36.211457" transform="rotate(-0 406.132279 36.211457)">250 毫秒</text>
    </g>
    <g id="text_5">
-    <text style="fill: #4f647c; font: 700 9.4px 'DejaVu Sans'; text-anchor: middle" x="522.761273" y="29.676563" transform="rotate(-0 522.761273 29.676563)">Gate outcome</text>
+    <text style="fill: #4f647c; font: 700 11px 'Microsoft YaHei'; text-anchor: middle" x="536.965269" y="14.070646" transform="rotate(-0 536.965269 14.070646)">逐机过门结果</text>
    </g>
    <g id="text_6">
-    <text style="fill: #1c5b97; font: 700 9.4px 'DejaVu Sans'; text-anchor: middle" x="484.463092" y="45.396539" transform="rotate(-0 484.463092 45.396539)">A</text>
+    <text style="fill: #1c5b97; font: 700 10px 'Microsoft YaHei'; text-anchor: middle" x="480.101461" y="36.211457" transform="rotate(-0 480.101461 36.211457)">A</text>
    </g>
    <g id="text_7">
-    <text style="fill: #a24425; font: 700 9.4px 'DejaVu Sans'; text-anchor: middle" x="522.263894" y="45.396539" transform="rotate(-0 522.263894 45.396539)">B</text>
+    <text style="fill: #a24425; font: 700 10px 'Microsoft YaHei'; text-anchor: middle" x="536.965269" y="36.211457" transform="rotate(-0 536.965269 36.211457)">B</text>
    </g>
    <g id="text_8">
-    <text style="fill: #087467; font: 700 9.4px 'DejaVu Sans'; text-anchor: middle" x="559.567318" y="45.396539" transform="rotate(-0 559.567318 45.396539)">C</text>
+    <text style="fill: #087467; font: 700 10px 'Microsoft YaHei'; text-anchor: middle" x="593.829078" y="36.211457" transform="rotate(-0 593.829078 36.211457)">C</text>
    </g>
    <g id="text_9">
-    <text style="fill: #4f647c; font: 700 9.4px 'DejaVu Sans'; text-anchor: middle" x="657.053598" y="29.676563" transform="rotate(-0 657.053598 29.676563)">Aircraft passed</text>
+    <text style="fill: #4f647c; font: 700 10px 'Microsoft YaHei'; text-anchor: middle" x="671.034411" y="36.211457" transform="rotate(-0 671.034411 36.211457)">过门数</text>
    </g>
    <g id="text_10">
-    <text style="fill: #15263d; font: 700 9.4px 'DejaVu Sans'; text-anchor: start" x="18.916367" y="53.018345" transform="rotate(-0 18.916367 53.018345)">A and B each need two corrections</text>
+    <text style="fill: #15263d; font: 700 11px 'Microsoft YaHei'; text-anchor: start" x="23.341765" y="63.15283" transform="rotate(-0 23.341765 63.15283)">上半图　三架均受横向扰动</text>
    </g>
    <g id="text_11">
-    <text style="fill: #15263d; font: 700 9.4px 'DejaVu Sans'; text-anchor: start" x="18.916367" y="189.258137" transform="rotate(-0 18.916367 189.258137)">A can fly on its onboard controller</text>
+    <text style="fill: #15263d; font: 10px 'Microsoft YaHei'; text-anchor: start" x="294.253892" y="62.877439" transform="rotate(-0 294.253892 62.877439)">A、B 各需两条，C 需一条</text>
    </g>
    <g id="text_12">
-    <text style="fill: #15263d; font: 9px 'DejaVu Sans'; text-anchor: start" x="20.905883" y="91.229001" transform="rotate(-0 20.905883 91.229001)">EDF with reservation</text>
+    <text style="fill: #15263d; font: 700 10px 'Microsoft YaHei'; text-anchor: start" x="23.341765" y="106.273429" transform="rotate(-0 23.341765 106.273429)">最早期限优先</text>
    </g>
-   <g id="PathCollection_13">
+   <g id="text_13">
+    <text style="fill: #4f647c; font: 8.2px 'Microsoft YaHei'; text-anchor: start" x="23.341765" y="120.390662" transform="rotate(-0 23.341765 120.390662)">先处理最早到期的一条</text>
+   </g>
+   <g id="PathCollection_1">
     <defs>
-     <path id="mdd3a00cbd7" d="M 0 11.067972
-C 2.93526 11.067972 5.750695 9.90178 7.826238 7.826238
-C 9.90178 5.750695 11.067972 2.93526 11.067972 0
-C 11.067972 -2.93526 9.90178 -5.750695 7.826238 -7.826238
-C 5.750695 -9.90178 2.93526 -11.067972 0 -11.067972
-C -2.93526 -11.067972 -5.750695 -9.90178 -7.826238 -7.826238
-C -9.90178 -5.750695 -11.067972 -2.93526 -11.067972 0
-C -11.067972 2.93526 -9.90178 5.750695 -7.826238 7.826238
-C -5.750695 9.90178 -2.93526 11.067972 0 11.067972
+     <path id="mbafd06623c" d="M 0 8.87412
+C 2.353444 8.87412 4.610814 7.939086 6.27495 6.27495
+C 7.939086 4.610814 8.87412 2.353444 8.87412 0
+C 8.87412 -2.353444 7.939086 -4.610814 6.27495 -6.27495
+C 4.610814 -7.939086 2.353444 -8.87412 0 -8.87412
+C -2.353444 -8.87412 -4.610814 -7.939086 -6.27495 -6.27495
+C -7.939086 -4.610814 -8.87412 -2.353444 -8.87412 0
+C -8.87412 2.353444 -7.939086 4.610814 -6.27495 6.27495
+C -4.610814 7.939086 -2.353444 8.87412 0 8.87412
 z
 " style="stroke: #1c5b97"/>
     </defs>
     <g clip-path="url(#p3e20f59708)">
-     <use xlink:href="#mdd3a00cbd7" x="219.360096" y="88.745564" style="fill: #1c5b97; stroke: #1c5b97"/>
+     <use xlink:href="#mbafd06623c" x="248.947769" y="110.161767" style="fill: #1c5b97; stroke: #1c5b97"/>
     </g>
    </g>
-   <g id="text_13">
-    <text style="fill: #ffffff; font: 700 9.4px 'DejaVu Sans'; text-anchor: middle" x="219.360096" y="91.339376" transform="rotate(-0 219.360096 91.339376)">A</text>
-   </g>
-   <g id="PathCollection_14">
+   <g id="PathCollection_2">
     <defs>
-     <path id="m47371db19c" d="M 0 11.067972
-C 2.93526 11.067972 5.750695 9.90178 7.826238 7.826238
-C 9.90178 5.750695 11.067972 2.93526 11.067972 0
-C 11.067972 -2.93526 9.90178 -5.750695 7.826238 -7.826238
-C 5.750695 -9.90178 2.93526 -11.067972 0 -11.067972
-C -2.93526 -11.067972 -5.750695 -9.90178 -7.826238 -7.826238
-C -9.90178 -5.750695 -11.067972 -2.93526 -11.067972 0
-C -11.067972 2.93526 -9.90178 5.750695 -7.826238 7.826238
-C -5.750695 9.90178 -2.93526 11.067972 0 11.067972
+     <path id="mda4d388193" d="M 0 8.87412
+C 2.353444 8.87412 4.610814 7.939086 6.27495 6.27495
+C 7.939086 4.610814 8.87412 2.353444 8.87412 0
+C 8.87412 -2.353444 7.939086 -4.610814 6.27495 -6.27495
+C 4.610814 -7.939086 2.353444 -8.87412 0 -8.87412
+C -2.353444 -8.87412 -4.610814 -7.939086 -6.27495 -6.27495
+C -7.939086 -4.610814 -8.87412 -2.353444 -8.87412 0
+C -8.87412 2.353444 -7.939086 4.610814 -6.27495 6.27495
+C -4.610814 7.939086 -2.353444 8.87412 0 8.87412
 z
 " style="stroke: #a24425"/>
     </defs>
     <g clip-path="url(#p3e20f59708)">
-     <use xlink:href="#m47371db19c" x="311.375207" y="88.745564" style="fill: #a24425; stroke: #a24425"/>
+     <use xlink:href="#mda4d388193" x="327.540024" y="110.161767" style="fill: #a24425; stroke: #a24425"/>
+    </g>
+   </g>
+   <g id="PathCollection_3">
+    <g clip-path="url(#p3e20f59708)">
+     <use xlink:href="#mbafd06623c" x="406.132279" y="110.161767" style="fill: #1c5b97; stroke: #1c5b97"/>
     </g>
    </g>
    <g id="text_14">
-    <text style="fill: #ffffff; font: 700 9.4px 'DejaVu Sans'; text-anchor: middle" x="311.375207" y="91.339376" transform="rotate(-0 311.375207 91.339376)">B</text>
-   </g>
-   <g id="PathCollection_15">
-    <g clip-path="url(#p3e20f59708)">
-     <use xlink:href="#mdd3a00cbd7" x="403.390318" y="88.745564" style="fill: #1c5b97; stroke: #1c5b97"/>
-    </g>
+    <text style="fill: #087467; font: 9.5px 'Microsoft YaHei'; text-anchor: middle" x="480.101461" y="112.777977" transform="rotate(-0 480.101461 112.777977)">过门</text>
    </g>
    <g id="text_15">
-    <text style="fill: #ffffff; font: 700 9.4px 'DejaVu Sans'; text-anchor: middle" x="403.390318" y="91.339376" transform="rotate(-0 403.390318 91.339376)">A</text>
+    <text style="fill: #a24425; font: 9.5px 'Microsoft YaHei'; text-anchor: middle" x="536.965269" y="112.777977" transform="rotate(-0 536.965269 112.777977)">碰门</text>
    </g>
    <g id="text_16">
-    <text style="fill: #15263d; font: 700 9.4px 'DejaVu Sans'; text-anchor: middle" x="657.053598" y="91.339376" transform="rotate(-0 657.053598 91.339376)">1 / 3</text>
+    <text style="fill: #a24425; font: 9.5px 'Microsoft YaHei'; text-anchor: middle" x="593.829078" y="112.777977" transform="rotate(-0 593.829078 112.777977)">碰门</text>
    </g>
    <g id="text_17">
-    <text style="fill: #15263d; font: 9px 'DejaVu Sans'; text-anchor: start" x="20.905883" y="141.247107" transform="rotate(-0 20.905883 141.247107)">Sequence with reservation</text>
-   </g>
-   <g id="PathCollection_16">
-    <g clip-path="url(#p3e20f59708)">
-     <use xlink:href="#mdd3a00cbd7" x="219.360096" y="138.763669" style="fill: #1c5b97; stroke: #1c5b97"/>
-    </g>
+    <text style="fill: #15263d; font: 700 12px 'Microsoft YaHei'; text-anchor: middle" x="671.034411" y="113.466454" transform="rotate(-0 671.034411 113.466454)">1 / 3</text>
    </g>
    <g id="text_18">
-    <text style="fill: #ffffff; font: 700 9.4px 'DejaVu Sans'; text-anchor: middle" x="219.360096" y="141.357482" transform="rotate(-0 219.360096 141.357482)">A</text>
-   </g>
-   <g id="PathCollection_17">
-    <g clip-path="url(#p3e20f59708)">
-     <use xlink:href="#mdd3a00cbd7" x="311.375207" y="138.763669" style="fill: #1c5b97; stroke: #1c5b97"/>
-    </g>
+    <text style="fill: #15263d; font: 700 10px 'Microsoft YaHei'; text-anchor: start" x="23.341765" y="143.912809" transform="rotate(-0 23.341765 143.912809)">成组派发</text>
    </g>
    <g id="text_19">
-    <text style="fill: #ffffff; font: 700 9.4px 'DejaVu Sans'; text-anchor: middle" x="311.375207" y="141.357482" transform="rotate(-0 311.375207 141.357482)">A</text>
+    <text style="fill: #4f647c; font: 8.2px 'Microsoft YaHei'; text-anchor: start" x="23.341765" y="158.030041" transform="rotate(-0 23.341765 158.030041)">先看谁能收齐所需命令</text>
    </g>
-   <g id="PathCollection_18">
+   <g id="PathCollection_4">
+    <g clip-path="url(#p3e20f59708)">
+     <use xlink:href="#mbafd06623c" x="248.947769" y="147.801146" style="fill: #1c5b97; stroke: #1c5b97"/>
+    </g>
+   </g>
+   <g id="PathCollection_5">
+    <g clip-path="url(#p3e20f59708)">
+     <use xlink:href="#mbafd06623c" x="327.540024" y="147.801146" style="fill: #1c5b97; stroke: #1c5b97"/>
+    </g>
+   </g>
+   <g id="PathCollection_6">
     <defs>
-     <path id="m08aef6bd2f" d="M 0 11.067972
-C 2.93526 11.067972 5.750695 9.90178 7.826238 7.826238
-C 9.90178 5.750695 11.067972 2.93526 11.067972 0
-C 11.067972 -2.93526 9.90178 -5.750695 7.826238 -7.826238
-C 5.750695 -9.90178 2.93526 -11.067972 0 -11.067972
-C -2.93526 -11.067972 -5.750695 -9.90178 -7.826238 -7.826238
-C -9.90178 -5.750695 -11.067972 -2.93526 -11.067972 0
-C -11.067972 2.93526 -9.90178 5.750695 -7.826238 7.826238
-C -5.750695 9.90178 -2.93526 11.067972 0 11.067972
+     <path id="m547f775fc8" d="M 0 8.87412
+C 2.353444 8.87412 4.610814 7.939086 6.27495 6.27495
+C 7.939086 4.610814 8.87412 2.353444 8.87412 0
+C 8.87412 -2.353444 7.939086 -4.610814 6.27495 -6.27495
+C 4.610814 -7.939086 2.353444 -8.87412 0 -8.87412
+C -2.353444 -8.87412 -4.610814 -7.939086 -6.27495 -6.27495
+C -7.939086 -4.610814 -8.87412 -2.353444 -8.87412 0
+C -8.87412 2.353444 -7.939086 4.610814 -6.27495 6.27495
+C -4.610814 7.939086 -2.353444 8.87412 0 8.87412
 z
 " style="stroke: #087467"/>
     </defs>
     <g clip-path="url(#p3e20f59708)">
-     <use xlink:href="#m08aef6bd2f" x="403.390318" y="138.763669" style="fill: #087467; stroke: #087467"/>
+     <use xlink:href="#m547f775fc8" x="406.132279" y="147.801146" style="fill: #087467; stroke: #087467"/>
     </g>
    </g>
    <g id="text_20">
-    <text style="fill: #ffffff; font: 700 9.4px 'DejaVu Sans'; text-anchor: middle" x="403.390318" y="141.357482" transform="rotate(-0 403.390318 141.357482)">C</text>
+    <text style="fill: #087467; font: 9.5px 'Microsoft YaHei'; text-anchor: middle" x="480.101461" y="150.417357" transform="rotate(-0 480.101461 150.417357)">过门</text>
    </g>
    <g id="text_21">
-    <text style="fill: #15263d; font: 700 9.4px 'DejaVu Sans'; text-anchor: middle" x="657.053598" y="141.357482" transform="rotate(-0 657.053598 141.357482)">2 / 3</text>
+    <text style="fill: #a24425; font: 9.5px 'Microsoft YaHei'; text-anchor: middle" x="536.965269" y="150.417357" transform="rotate(-0 536.965269 150.417357)">碰门</text>
    </g>
    <g id="text_22">
-    <text style="fill: #15263d; font: 9px 'DejaVu Sans'; text-anchor: start" x="20.905883" y="226.99243" transform="rotate(-0 20.905883 226.99243)">Fixed table with reservation</text>
-   </g>
-   <g id="PathCollection_19">
-    <g clip-path="url(#p3e20f59708)">
-     <use xlink:href="#mdd3a00cbd7" x="219.360096" y="224.508993" style="fill: #1c5b97; stroke: #1c5b97"/>
-    </g>
+    <text style="fill: #087467; font: 9.5px 'Microsoft YaHei'; text-anchor: middle" x="593.829078" y="150.417357" transform="rotate(-0 593.829078 150.417357)">过门</text>
    </g>
    <g id="text_23">
-    <text style="fill: #ffffff; font: 700 9.4px 'DejaVu Sans'; text-anchor: middle" x="219.360096" y="227.102805" transform="rotate(-0 219.360096 227.102805)">A</text>
-   </g>
-   <g id="PathCollection_20">
-    <g clip-path="url(#p3e20f59708)">
-     <use xlink:href="#mdd3a00cbd7" x="311.375207" y="224.508993" style="fill: #1c5b97; stroke: #1c5b97"/>
-    </g>
+    <text style="fill: #15263d; font: 700 12px 'Microsoft YaHei'; text-anchor: middle" x="671.034411" y="151.105833" transform="rotate(-0 671.034411 151.105833)">2 / 3</text>
    </g>
    <g id="text_24">
-    <text style="fill: #ffffff; font: 700 9.4px 'DejaVu Sans'; text-anchor: middle" x="311.375207" y="227.102805" transform="rotate(-0 311.375207 227.102805)">A</text>
-   </g>
-   <g id="PathCollection_21">
-    <g clip-path="url(#p3e20f59708)">
-     <use xlink:href="#m08aef6bd2f" x="403.390318" y="224.508993" style="fill: #087467; stroke: #087467"/>
-    </g>
+    <text style="fill: #15263d; font: 700 11px 'Microsoft YaHei'; text-anchor: start" x="23.341765" y="188.912638" transform="rotate(-0 23.341765 188.912638)">下半图　仅撤掉 A 的横向扰动</text>
    </g>
    <g id="text_25">
-    <text style="fill: #ffffff; font: 700 9.4px 'DejaVu Sans'; text-anchor: middle" x="403.390318" y="227.102805" transform="rotate(-0 403.390318 227.102805)">C</text>
+    <text style="fill: #15263d; font: 10px 'Microsoft YaHei'; text-anchor: start" x="294.253892" y="188.637247" transform="rotate(-0 294.253892 188.637247)">A 靠本地控制即可过门，B、C 仍受扰</text>
    </g>
    <g id="text_26">
-    <text style="fill: #15263d; font: 700 9.4px 'DejaVu Sans'; text-anchor: middle" x="657.053598" y="227.102805" transform="rotate(-0 657.053598 227.102805)">2 / 3</text>
+    <text style="fill: #15263d; font: 700 10px 'Microsoft YaHei'; text-anchor: start" x="23.341765" y="231.590421" transform="rotate(-0 23.341765 231.590421)">沿用原受扰场景的固定表</text>
    </g>
    <g id="text_27">
-    <text style="fill: #15263d; font: 9px 'DejaVu Sans'; text-anchor: start" x="20.905883" y="276.534173" transform="rotate(-0 20.905883 276.534173)">Online with reservation</text>
+    <text style="fill: #4f647c; font: 8.2px 'Microsoft YaHei'; text-anchor: start" x="23.341765" y="245.707653" transform="rotate(-0 23.341765 245.707653)">前两次照表给 A</text>
    </g>
-   <g id="PathCollection_22">
+   <g id="PathCollection_7">
     <g clip-path="url(#p3e20f59708)">
-     <use xlink:href="#m47371db19c" x="219.360096" y="274.050735" style="fill: #a24425; stroke: #a24425"/>
+     <use xlink:href="#mbafd06623c" x="248.947769" y="235.478758" style="fill: #1c5b97; stroke: #1c5b97"/>
+    </g>
+   </g>
+   <g id="PathCollection_8">
+    <g clip-path="url(#p3e20f59708)">
+     <use xlink:href="#mbafd06623c" x="327.540024" y="235.478758" style="fill: #1c5b97; stroke: #1c5b97"/>
+    </g>
+   </g>
+   <g id="PathCollection_9">
+    <g clip-path="url(#p3e20f59708)">
+     <use xlink:href="#m547f775fc8" x="406.132279" y="235.478758" style="fill: #087467; stroke: #087467"/>
     </g>
    </g>
    <g id="text_28">
-    <text style="fill: #ffffff; font: 700 9.4px 'DejaVu Sans'; text-anchor: middle" x="219.360096" y="276.644548" transform="rotate(-0 219.360096 276.644548)">B</text>
-   </g>
-   <g id="PathCollection_23">
-    <g clip-path="url(#p3e20f59708)">
-     <use xlink:href="#m08aef6bd2f" x="311.375207" y="274.050735" style="fill: #087467; stroke: #087467"/>
-    </g>
+    <text style="fill: #087467; font: 9.5px 'Microsoft YaHei'; text-anchor: middle" x="480.101461" y="238.094969" transform="rotate(-0 480.101461 238.094969)">过门</text>
    </g>
    <g id="text_29">
-    <text style="fill: #ffffff; font: 700 9.4px 'DejaVu Sans'; text-anchor: middle" x="311.375207" y="276.644548" transform="rotate(-0 311.375207 276.644548)">C</text>
-   </g>
-   <g id="PathCollection_24">
-    <g clip-path="url(#p3e20f59708)">
-     <use xlink:href="#m47371db19c" x="403.390318" y="274.050735" style="fill: #a24425; stroke: #a24425"/>
-    </g>
+    <text style="fill: #a24425; font: 9.5px 'Microsoft YaHei'; text-anchor: middle" x="536.965269" y="238.094969" transform="rotate(-0 536.965269 238.094969)">碰门</text>
    </g>
    <g id="text_30">
-    <text style="fill: #ffffff; font: 700 9.4px 'DejaVu Sans'; text-anchor: middle" x="403.390318" y="276.644548" transform="rotate(-0 403.390318 276.644548)">B</text>
+    <text style="fill: #087467; font: 9.5px 'Microsoft YaHei'; text-anchor: middle" x="593.829078" y="238.094969" transform="rotate(-0 593.829078 238.094969)">过门</text>
    </g>
    <g id="text_31">
-    <text style="fill: #15263d; font: 700 9.4px 'DejaVu Sans'; text-anchor: middle" x="657.053598" y="276.644548" transform="rotate(-0 657.053598 276.644548)">3 / 3</text>
+    <text style="fill: #15263d; font: 700 12px 'Microsoft YaHei'; text-anchor: middle" x="671.034411" y="238.783446" transform="rotate(-0 671.034411 238.783446)">2 / 3</text>
    </g>
    <g id="text_32">
-    <text style="fill: #4f647c; font: 8.5px 'DejaVu Sans'; text-anchor: start" x="20.905883" y="314.06522" transform="rotate(-0 20.905883 314.06522)">Observed closed-loop sequences  ·  circle: passed  ·  cross: contact</text>
+    <text style="fill: #15263d; font: 700 10px 'Microsoft YaHei'; text-anchor: start" x="23.341765" y="269.2298" transform="rotate(-0 23.341765 269.2298)">按实时状态在线选机</text>
+   </g>
+   <g id="text_33">
+    <text style="fill: #4f647c; font: 8.2px 'Microsoft YaHei'; text-anchor: start" x="23.341765" y="283.347033" transform="rotate(-0 23.341765 283.347033)">在线按期限派发也选同一顺序</text>
+   </g>
+   <g id="PathCollection_10">
+    <g clip-path="url(#p3e20f59708)">
+     <use xlink:href="#mda4d388193" x="248.947769" y="273.118137" style="fill: #a24425; stroke: #a24425"/>
+    </g>
+   </g>
+   <g id="PathCollection_11">
+    <g clip-path="url(#p3e20f59708)">
+     <use xlink:href="#m547f775fc8" x="327.540024" y="273.118137" style="fill: #087467; stroke: #087467"/>
+    </g>
+   </g>
+   <g id="PathCollection_12">
+    <g clip-path="url(#p3e20f59708)">
+     <use xlink:href="#mda4d388193" x="406.132279" y="273.118137" style="fill: #a24425; stroke: #a24425"/>
+    </g>
+   </g>
+   <g id="text_34">
+    <text style="fill: #087467; font: 9.5px 'Microsoft YaHei'; text-anchor: middle" x="480.101461" y="275.734348" transform="rotate(-0 480.101461 275.734348)">过门</text>
+   </g>
+   <g id="text_35">
+    <text style="fill: #087467; font: 9.5px 'Microsoft YaHei'; text-anchor: middle" x="536.965269" y="275.734348" transform="rotate(-0 536.965269 275.734348)">过门</text>
+   </g>
+   <g id="text_36">
+    <text style="fill: #087467; font: 9.5px 'Microsoft YaHei'; text-anchor: middle" x="593.829078" y="275.734348" transform="rotate(-0 593.829078 275.734348)">过门</text>
+   </g>
+   <g id="text_37">
+    <text style="fill: #15263d; font: 700 12px 'Microsoft YaHei'; text-anchor: middle" x="671.034411" y="276.422825" transform="rotate(-0 671.034411 276.422825)">3 / 3</text>
+   </g>
+   <g id="text_38">
+    <text style="fill: #4f647c; font: 8.4px 'Microsoft YaHei'; text-anchor: start" x="23.341765" y="309.971084" transform="rotate(-0 23.341765 309.971084)">带字母的圆圈表示飞控按时采用的命令。四行均给纠偏留位，使用同一个 11 号纠偏模型。</text>
+   </g>
+   <g id="text_39">
+    <text style="fill: #ffffff; font: 700 10px 'Microsoft YaHei'; text-anchor: middle" x="248.947769" y="112.915673" transform="rotate(-0 248.947769 112.915673)">A</text>
+   </g>
+   <g id="text_40">
+    <text style="fill: #ffffff; font: 700 10px 'Microsoft YaHei'; text-anchor: middle" x="327.540024" y="112.915673" transform="rotate(-0 327.540024 112.915673)">B</text>
+   </g>
+   <g id="text_41">
+    <text style="fill: #ffffff; font: 700 10px 'Microsoft YaHei'; text-anchor: middle" x="406.132279" y="112.915673" transform="rotate(-0 406.132279 112.915673)">A</text>
+   </g>
+   <g id="text_42">
+    <text style="fill: #ffffff; font: 700 10px 'Microsoft YaHei'; text-anchor: middle" x="248.947769" y="150.555052" transform="rotate(-0 248.947769 150.555052)">A</text>
+   </g>
+   <g id="text_43">
+    <text style="fill: #ffffff; font: 700 10px 'Microsoft YaHei'; text-anchor: middle" x="327.540024" y="150.555052" transform="rotate(-0 327.540024 150.555052)">A</text>
+   </g>
+   <g id="text_44">
+    <text style="fill: #ffffff; font: 700 10px 'Microsoft YaHei'; text-anchor: middle" x="406.132279" y="150.555052" transform="rotate(-0 406.132279 150.555052)">C</text>
+   </g>
+   <g id="text_45">
+    <text style="fill: #ffffff; font: 700 10px 'Microsoft YaHei'; text-anchor: middle" x="248.947769" y="238.232665" transform="rotate(-0 248.947769 238.232665)">A</text>
+   </g>
+   <g id="text_46">
+    <text style="fill: #ffffff; font: 700 10px 'Microsoft YaHei'; text-anchor: middle" x="327.540024" y="238.232665" transform="rotate(-0 327.540024 238.232665)">A</text>
+   </g>
+   <g id="text_47">
+    <text style="fill: #ffffff; font: 700 10px 'Microsoft YaHei'; text-anchor: middle" x="406.132279" y="238.232665" transform="rotate(-0 406.132279 238.232665)">C</text>
+   </g>
+   <g id="text_48">
+    <text style="fill: #ffffff; font: 700 10px 'Microsoft YaHei'; text-anchor: middle" x="248.947769" y="275.872044" transform="rotate(-0 248.947769 275.872044)">B</text>
+   </g>
+   <g id="text_49">
+    <text style="fill: #ffffff; font: 700 10px 'Microsoft YaHei'; text-anchor: middle" x="327.540024" y="275.872044" transform="rotate(-0 327.540024 275.872044)">C</text>
+   </g>
+   <g id="text_50">
+    <text style="fill: #ffffff; font: 700 10px 'Microsoft YaHei'; text-anchor: middle" x="406.132279" y="275.872044" transform="rotate(-0 406.132279 275.872044)">B</text>
    </g>
   </g>
  </g>

@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | 1 整体框架 | AirSim 内每架飞机自己维持基础飞行。Zynq PS 根据飞行状态和纠偏序列选机，随后检查 DPU 的留位能否与后台期限共存。真板 DPU 算出的额外修正经 RPC 回到飞控。 | [PDF](01_framework.pdf) · [SVG](01_framework.svg) · [PNG](01_framework.png) |
 | 2 纠偏的时机和条数 | 左边是早一点和快到门时各发一条的配对净空增益，点是单次配对，线是中位数。右边固定初态和模型，分别给零条、只早发、只晚发、前后都发，点是单场净空，顶部数字是无接触过门数。 | [PDF](02_phase_and_followup.pdf) · [SVG](02_phase_and_followup.svg) · [PNG](02_phase_and_followup.png) |
-| 3 成组派发和状态选机 | 上半图三条命令都按时采用，EDF 与成组派发的过门数不同。下半图 A 已能靠本地正常飞行，在线方案把两个机会交给 B，另一个给 C。用的是 50 场到达试验中预定的第一轮，完整统计见工程框架。 | [PDF](03_sequence_scheduling.pdf) · [SVG](03_sequence_scheduling.svg) · [PNG](03_sequence_scheduling.png) |
+| 3 成组派发和状态选机 | 上半图三架均受横向扰动，最早期限优先和成组派发分别过门一架、两架。下半图只撤掉 A 的扰动，B、C 仍受扰。原固定表仍发给 A、A、C，在线按期限派发和成组派发都改发给 B、C、B。四行共用同一纠偏模型和留位规则。图中取 50 场到达试验中预定的第一轮，完整统计见工程框架。 | [PDF](03_sequence_scheduling.pdf) · [SVG](03_sequence_scheduling.svg) · [PNG](03_sequence_scheduling.png) |
 | 4 DPU 交接 | 37 ms 后台期限的首轮原始板端记录。横轴用板端时钟，色条画的是 DPU 实际执行区间。只按设备用完的时刻交接时，后台先于自己的期限结束，第三次纠偏也由飞控按时采用。 | [PDF](04_device_handoff.pdf) · [SVG](04_device_handoff.svg) · [PNG](04_device_handoff.png) |
 | 5 连续队列闭环 | 左图为过门架次除以每种方法的总架次，右图为后台超期数除以该方法的后台任务数。各点是对应负载档位全部可比区组的汇总，图中注明区组数量。 | [PDF](05_continuous_queue.pdf) · [SVG](05_continuous_queue.svg) · [PNG](05_continuous_queue.png) |
 | 6 实测轨迹与逐机净空 | 中负载第 1 组的三架飞机怎样接近第三道门。符号标出飞控实际采用纠偏的位置。下右图展示六组中每架飞机的配对净空变化。 | [PDF](06_trajectory_comparison.pdf) · [SVG](06_trajectory_comparison.svg) · [PNG](06_trajectory_comparison.png) |
