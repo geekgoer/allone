@@ -110,6 +110,18 @@ def demand(rows):
                 path_reservation_ms=PATH_MS, command_deadline_ms=DEADLINE_MS)
 
 
+def write_calendar(path, rows):
+    with path.open('w',newline='',encoding='utf-8') as f:
+        out=csv.DictWriter(f,fieldnames=list(rows[0]))
+        out.writeheader()
+        out.writerows(rows)
+
+
+def paired_schedule(selection):
+    return [(f'pair_{k:02}_{arm}',selection[arm],MAIN_CALLS) for k in range(1,7)
+            for arm in (('a','b') if k%2 else ('b','a'))]
+
+
 def make_plans(case, folder):
     choices = {
         'a135': ([135]*3,None), 'a165': ([165]*3,None), 'a180': ([180]*3,None),
@@ -130,10 +142,7 @@ def make_plans(case, folder):
         stats=demand(rows)
         index[name]=dict(periods=periods, hard_ms=hard, **stats,
                          eligible=stats['calls']<=MAIN_CALLS and stats['predicted_worst_path_ms']<=DEADLINE_MS)
-        with (folder/f'{name}.csv').open('w',newline='',encoding='utf-8') as f:
-            out=csv.DictWriter(f,fieldnames=list(rows[0]))
-            out.writeheader()
-            out.writerows(rows)
+        write_calendar(folder/f'{name}.csv', rows)
     write_json(folder/'candidates.json',index)
     return index
 
@@ -190,7 +199,45 @@ def freeze(folder):
     print(json.dumps(index,indent=2))
 
 
+def freeze_equal_calls(folder, original):
+    """Prepare a new A against the exact B from the first whole-route heldout run."""
+    source=original/'freeze'
+    manifest=json.loads((source/'sha256.json').read_bytes())
+    selection_bytes=(original/'heldout/frozen_selection.json').read_bytes()
+    selection=json.loads(selection_bytes)
+    b_name=selection['b']
+    route_bytes=(source/'route.json').read_bytes()
+    b_bytes=(original/'heldout/B_releases.csv').read_bytes()
+    for name,data in [('route.json',route_bytes),(b_name+'.csv',b_bytes)]:
+        if hashlib.sha256(data).hexdigest()!=manifest[name]:
+            raise ValueError('historical file differs from its frozen digest: '+name)
+    case=json.loads(route_bytes)
+    fixed=calendar(case,[172]*3)
+    segmented=list(csv.DictReader(b_bytes.decode('utf-8').splitlines()))
+    for name in VEHICLES:
+        for rows in (fixed,segmented):
+            own=[r for r in rows if r['vehicle']==name]
+            if len(own)!=140 or any(int(r['model'])!=5 for r in own):
+                raise ValueError('expected 140 model-5 calls for '+name)
+    folder.mkdir(parents=True)
+    (folder/'route.json').write_bytes(route_bytes)
+    (folder/(b_name+'.csv')).write_bytes(b_bytes)
+    write_calendar(folder/'a172.csv',fixed)
+    comparison={k:selection[k] for k in ('net_tolerance_m','rmse_tolerance_m','spent_tolerance_fraction')}
+    comparison.update(a='a172',b=b_name,budget_us=MAIN_CALLS*COST_US,calls_per_vehicle=140,
+                      original_selection_sha256=hashlib.sha256(selection_bytes).hexdigest())
+    write_json(folder/'equal_selection.json',comparison)
+    write_json(folder/'matrix.json',paired_schedule(comparison))
+    write_json(folder/'sha256.json',{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(folder.iterdir())})
+    print('Frozen six A172/B pairs, 140 calls per vehicle and arm:',folder)
+
+
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('output',type=Path)
-    freeze(p.parse_args().output)
+    p.add_argument('--equal-calls-from',type=Path,help='original run containing freeze/ and heldout/')
+    args=p.parse_args()
+    if args.equal_calls_from:
+        freeze_equal_calls(args.output,args.equal_calls_from)
+    else:
+        freeze(args.output)

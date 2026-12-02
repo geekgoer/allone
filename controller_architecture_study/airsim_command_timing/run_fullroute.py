@@ -18,7 +18,7 @@ from gate_route import segment_gate_crossing
 from gate_visualization import spawn_gate_sequences
 from .run_central_admission import VEHICLES, remote
 from .run_single_dnn_actions import collect
-from .fullroute_plan import COST_US, DEADLINE_MS, MAIN_CALLS, WIDE_CALLS, gates, reference, write_json
+from .fullroute_plan import COST_US, DEADLINE_MS, MAIN_CALLS, WIDE_CALLS, gates, paired_schedule, reference, write_json
 
 
 def read(path):
@@ -43,6 +43,8 @@ def track_metrics(track, case, plane, origin):
         cross=next((c for a,b in zip(positions,positions[1:]) if (c:=segment_gate_crossing(a,b,gate))),None)
         marks.append(None if cross is None else margin(cross))
     report=dict(gates=len(marks), plane_crossings=sum(m is not None for m in marks),
+                aperture_crossings=sum(m is not None and m > -case['body_plus_margin_m'] for m in marks),
+                body_clear_crossings=sum(m is not None and m > 0 for m in marks),
                 margin_by_gate_m=marks, min_margin_m=min((m for m in marks if m is not None),default=None),
                 contacts=sorted({r['collision'] for r in track if r['collision']}), samples=len(track),
                 rmse_m=None, bend_rmse_m=None, cross_track_rmse_m=None, bend_cross_track_rmse_m=None)
@@ -90,14 +92,17 @@ def summarize(folder):
                     for t,_ in jobs_with_cost),default=0)
     delivered=sum(r['status']=='adopted' for r in rows)
     crossings=sum(m['plane_crossings'] for m in metrics.values())
+    apertures=sum(m['aperture_crossings'] for m in metrics.values())
+    clearances=sum(m['body_clear_crossings'] for m in metrics.values())
     total_gates=sum(m['gates'] for m in metrics.values())
     status=Counter(r['status'] for r in rows)
     if len(rows)<len(calendar):
         status['unobserved']=len(calendar)-len(rows)
-    complete=(crossings==total_gates and all(not m['contacts'] for m in metrics.values()))
+    complete=(apertures==total_gates and all(not m['contacts'] for m in metrics.values()))
     timing=bool(raw.get('clock_consistent') and delivered==len(calendar) and dpu_us<=cfg['budget_us'])
     qualified=(complete and timing and all(m['rmse_m'] is not None for m in metrics.values()))
-    return dict(total_gates=total_gates, plane_crossings=crossings, complete=complete,
+    return dict(total_gates=total_gates, plane_crossings=crossings, aperture_crossings=apertures,
+                body_clear_crossings=clearances, complete=complete,
                 timing=timing, qualified=qualified, dpu_us=dpu_us, peak_1s_dpu_us=peak_dpu(1000) if raw else None,
                 planned=len(calendar), adopted=delivered, status=dict(status), aircraft=metrics,
                 min_margin_m=min(m['min_margin_m'] for m in metrics.values()) if complete else None,
@@ -203,7 +208,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--freeze',type=Path,required=True)
     p.add_argument('--output',type=Path,required=True)
-    p.add_argument('--suite',choices=('smoke','development','heldout','replay'),required=True)
+    p.add_argument('--suite',choices=('smoke','development','heldout','equal_calls','replay'),required=True)
     p.add_argument('--selection',type=Path)
     p.add_argument('--binary')
     p.add_argument('--remote-dir',default='/home/root/tcs_dnn_actions_20261201_001/validated')
@@ -224,24 +229,31 @@ def main():
         if hashlib.sha256((args.freeze/name).read_bytes()).hexdigest()!=digest:
             raise ValueError('modified frozen plan '+name)
     case=read(args.freeze/'route.json')
-    candidates=read(args.freeze/'candidates.json')
     if args.suite=='smoke':
         schedule=[('a165__1','a165',MAIN_CALLS)]
     elif args.suite=='development':
+        candidates=read(args.freeze/'candidates.json')
         schedule=[(f'a165__{k}','a165',MAIN_CALLS) for k in range(1,4)]
         schedule.extend((f'{name}__1',name,MAIN_CALLS)
                         for name,row in candidates.items() if name!='a165' and row['eligible'])
         schedule.append(('a135_wide__1','a135',WIDE_CALLS))
     else:
-        selection=read(args.selection) if args.selection else {}
+        if args.suite=='equal_calls':
+            if args.selection:
+                p.error('equal_calls uses the selection in its frozen directory')
+            selection=read(args.freeze/'equal_selection.json')
+        else:
+            selection=read(args.selection) if args.selection else {}
         if not all(selection.get(k) for k in ('a','b','net_tolerance_m','rmse_tolerance_m')):
             p.error('heldout requires frozen successful development and three qualified a165 repeats')
-        schedule=[(f'pair_{k:02}_{arm}',selection[arm],MAIN_CALLS) for k in range(1,7)
-                  for arm in ('a','b')[::1 if k%2 else -1]]
-        schedule.append(('wide_reference','a135',WIDE_CALLS))
+        schedule=paired_schedule(selection)
+        if args.suite=='equal_calls' and [list(row) for row in schedule]!=read(args.freeze/'matrix.json'):
+            p.error('requested run differs from the frozen equal-calls matrix')
+        if args.suite=='heldout':
+            schedule.append(('wide_reference','a135',WIDE_CALLS))
     args.output.mkdir(parents=True)
     write_json(args.output/'matrix.json',schedule)
-    if args.suite=='heldout':
+    if args.suite in ('heldout','equal_calls'):
         write_json(args.output/'frozen_selection.json',selection)
         for arm in ('a','b'):
             planned=(args.freeze/f'{selection[arm]}.csv').read_bytes()
@@ -258,7 +270,7 @@ def main():
             write_json(path/'failure.json',dict(error=repr(e)))
         results[trial]=summarize(path)
         row=results[trial]
-        print(trial,row['plane_crossings'],row['adopted'],row['planned'],row['status'],row['dpu_us'],flush=True)
+        print(trial,row['aperture_crossings'],row['adopted'],row['planned'],row['status'],row['dpu_us'],flush=True)
         write_json(args.output/'summary.json',results)
     if args.suite=='development':
         ranked={name:r for name,r in results.items() if not name.startswith('a135_wide')}

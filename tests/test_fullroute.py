@@ -1,13 +1,16 @@
 """Regression checks for the frozen calendars and failure denominators."""
 
+import hashlib
+import json
+
 import numpy as np
 import pytest
 
 from controller_architecture_study.airsim_command_timing.fullroute_plan import (
-    calendar, check_scene, reference, scene, write_json,
+    calendar, check_scene, freeze_equal_calls, reference, scene, write_calendar, write_json,
 )
 from controller_architecture_study.airsim_command_timing.run_central_admission import VEHICLES
-from controller_architecture_study.airsim_command_timing.run_fullroute import summarize
+from controller_architecture_study.airsim_command_timing.run_fullroute import jobs, summarize
 
 
 def test_freeze_agrees_on_ties_and_preserves_periods():
@@ -47,3 +50,45 @@ def test_route_denominator_with_partial_and_missing_board(tmp_path, end, has_boa
     if not has_board:
         assert result['status']=={'unobserved':len(rows)}
         assert result['dpu_us'] is None
+
+
+@pytest.mark.parametrize('height_offset,apertures,clear,complete', [(3.,0,0,False),(1.,18,0,True)])
+def test_plane_crossing_distinguishes_aperture_and_body(tmp_path,height_offset,apertures,clear,complete):
+    case=scene()
+    write_json(tmp_path/'config.json',dict(case=case,jobs=[],budget_us=44400))
+    tracks={}
+    for i,name in enumerate(VEHICLES):
+        tracks[name]=[dict(position=(reference(case['layouts'][i],t)+[0,0,height_offset]).tolist(),collision=None)
+                      for t in np.arange(0,24.01,.05)]
+    write_json(tmp_path/'tracks.json',tracks)
+    result=summarize(tmp_path)
+    assert result['plane_crossings']==18
+    assert result['aperture_crossings']==apertures
+    assert result['body_clear_crossings']==clear
+    assert result['complete'] is complete
+
+
+def test_equal_calls_keeps_frozen_b_and_balances_each_aircraft(tmp_path):
+    original=tmp_path/'original'
+    source=original/'freeze'
+    held=original/'heldout'
+    source.mkdir(parents=True)
+    held.mkdir()
+    case=scene()
+    write_json(source/'route.json',case)
+    b=held/'B_releases.csv'
+    write_calendar(b,calendar(case,[180]*3,150))
+    write_json(held/'frozen_selection.json',dict(b='b180_150',net_tolerance_m=.013,
+               rmse_tolerance_m=.01,spent_tolerance_fraction=.05))
+    write_json(source/'sha256.json',{name:hashlib.sha256(p.read_bytes()).hexdigest()
+               for name,p in [('route.json',source/'route.json'),('b180_150.csv',b)]})
+    new=tmp_path/'new'
+    freeze_equal_calls(new,original)
+    assert (new/'b180_150.csv').read_bytes()==b.read_bytes()
+    for name in ('a172','b180_150'):
+        rows=jobs(new/(name+'.csv'))
+        assert all(sum(r['vehicle']==v for r in rows)==140 for v in VEHICLES)
+        if name=='a172':
+            assert {r['period_ms'] for r in rows}=={172}
+    matrix=json.loads((new/'matrix.json').read_bytes())
+    assert [row[1] for row in matrix]==['a172','b180_150','b180_150','a172']*3
