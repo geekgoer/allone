@@ -10,7 +10,6 @@ import subprocess
 from threading import Event
 from time import perf_counter_ns
 
-import airsim
 import numpy as np
 
 from environment import Gate
@@ -63,12 +62,12 @@ def scene(layout, phase, direction, displaced):
     return pos,vel,gate,angle
 
 
-def collect(stop, host, port):
+def collect(stop, host, port, vehicle=VEHICLE):
     rows=[]
     with LocalRpc(port,host) as rpc:
         while not stop.is_set():
             stamp=perf_counter_ns()
-            state=rpc.call('getMultirotorState',VEHICLE)
+            state=rpc.call('getMultirotorState',vehicle)
             kin=state['kinematics_estimated']
             xyz=lambda key:[kin[key][axis+'_val'] for axis in 'xyz']
             contact=state['collision']
@@ -101,6 +100,8 @@ def geometry(track, gate, angle, width, layout, objects):
 
 
 def trial(args, client, phase, displaced, arm, name):
+    import airsim
+
     layout=route(args.direction)
     pos,vel,gate,angle=scene(layout,phase,args.direction,displaced)
     period,model=ARMS[arm]
@@ -210,6 +211,8 @@ def summarize(groups):
 
 
 def main():
+    import airsim
+
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--sim-host',default='192.168.77.1')
     p.add_argument('--port',type=int,default=41593)

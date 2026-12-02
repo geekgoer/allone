@@ -183,10 +183,106 @@ struct Edit {
     }
 };
 
+// One extra small-model call in a 540 ms burst. Its middle release
+// coincides with a peer release; move that peer one complete slot earlier.
+// The third owner's existing reservations never move.
+constexpr Ns burst_slot=21*ms;
+constexpr int model5_reserve_us=160;
+std::vector<Cell> burst_table(Ns origin, int target) {
+    std::vector<Cell> table;
+    const std::array<int,3> phase{{0,90,112}};
+    auto add=[&](int i, Ns t) {table.push_back({i,t,t,t+burst_slot,5});};
+    for (int i=0;i<3;++i) {
+        const Ns start=origin+phase[i]*ms;
+        for (int k=0;k<8;++k) {
+            if (i==target && (k==2 || k==3)) continue;
+            Ns t=start+k*period;
+            if (i<2 && target>=0 && i!=target && t==origin+phase[target]*ms+450*ms)
+                t-=burst_slot;
+            add(i,t);
+        }
+        if (i==target) for (int k=1;k<=3;++k) add(i,start+period+k*135*ms);
+    }
+    std::sort(table.begin(),table.end(),[](const Cell& a,const Cell& b){return a.begin<b.begin;});
+    // Reserve the largest usable receive window up to the 36 ms freshness cap.
+    // Drone3 ends before the earliest next release in *either* edit, even if
+    // that edit isn't selected. Its reservation is identical in all tables.
+    for (std::size_t k=0;k<table.size();++k) {
+        auto& cell=table[k];
+        Ns room=k+1<table.size() ? table[k+1].begin-cell.begin : freshness;
+        if (cell.vehicle==2) {
+            const Ns at=cell.release-origin;
+            room=(at==292*ms || at==652*ms) ? 23*ms : freshness;
+        }
+        cell.end=cell.begin+std::min(freshness,room);
+    }
+    return table;
+}
+
+Json select_burst(rpc::client& rpc, const Json& cfg, const LinkClock& clock, Ns origin,
+                  const std::array<std::string,3>& names, const std::array<std::uint64_t,3>& versions,
+                  const f::Trajectory& route, std::vector<Cell>& live) {
+    const std::string policy=cfg.at("policy");
+    require(policy=="static" || policy=="local" || policy=="global","unknown burst policy");
+    const Ns start=now();
+    Json reads=Json::array(), evidence=Json::array();
+    std::array<Ns,3> previous{};
+    std::array<Sample,3> samples{};
+    int target=-1;
+    double largest=-1;
+    bool valid=true;
+    for (int i=0;i<(policy=="static" ? 0 : policy=="global" ? 3 : 2);++i) {
+        reads.push_back(names[i]);
+        Sample& s=samples[i];
+        const bool inject=cfg.value("reject_version",false) && i==0;
+        if (!versions[i] || !read_sample(rpc,names[i],versions[i]+int(inject),s)) {
+            valid=false;
+            continue;
+        }
+        previous[i]=clock.earliest(s.adopted);
+        if (i==2) continue;
+        // This route has constant reference x velocity of 1.6 m/s.
+        const double where=s.position[0]/1.6;
+        const auto ref=route.evaluate(where);
+        const double ey=s.position[1]-ref.position[1], vy=s.velocity[1]-ref.velocity[1];
+        const double tau=(cfg.at("gate_x").at(i).get<double>()-s.position[0])/std::max(.25,s.velocity[0]);
+        const double score=std::abs(ey+.25*vy);
+        const bool eligible=where>=1.95 && where<=2.95 && tau>.16 && tau<1.05 &&
+                            std::abs(ey)<=.18 && std::abs(vy)<=.55;
+        evidence.push_back({{"vehicle",names[i]},{"version",s.id},{"route_s",where},{"gate_s",tau},
+                            {"lateral_m",ey},{"lateral_mps",vy},{"eligible",eligible},{"score_m",score}});
+        if (eligible && score>largest) {largest=score; target=i;}
+    }
+    if (policy=="static") target=cfg.at("static_target").get<int>();
+    require(target>=-1 && target<2,"invalid burst target");
+    const auto proposed=burst_table(origin,target);
+    const Ns check=now();
+    for (std::size_t i=0;i<reads.size();++i)
+        valid=valid && clock.latest(samples[i].stamp)<=check && check-clock.earliest(samples[i].stamp)<=freshness;
+    const char* reason=!valid ? "missing_matching_state" : target<0 ? "no_candidate" : "installed";
+    bool install=valid && target>=0;
+    if (install && int(proposed.size())*model5_reserve_us>cfg.at("budget_us").get<int>()) {
+        install=false; reason="dpu_budget";
+    }
+    for (std::size_t k=3;install && k<proposed.size();++k) {
+        const auto& cell=proposed[k];
+        if (cell.begin<proposed[k-1].end || (previous[cell.vehicle] && cell.end-previous[cell.vehicle]>max_hold)) {
+            install=false; reason="path_or_hold_budget";
+        }
+        previous[cell.vehicle]=cell.release;
+    }
+    if (install && now()>=live[3].release) {install=false; reason="commit_late";}
+    if (install) live=proposed;
+    return {{"installed",install},{"reason",reason},{"target",target},{"state_reads",reads},{"assessments",evidence},
+            {"started_ns",start-origin},{"finished_ns",now()-origin}};
+}
+
 Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
     const auto clock=calibrate(rpc);
     const bool study=spec.count("single_study")!=0;
-    const Ns origin=now()+(study ? 110 : 350)*ms;
+    const bool burst=spec.count("fleet_burst")!=0;
+    const auto fleet=burst ? spec.at("fleet_burst") : Json(nullptr);
+    const Ns origin=now()+((study || burst) ? 110 : 350)*ms;
     const auto calibration=f::Calibration::from_json(spec.at("calibration"));
     const bool adaptive=spec.at("adaptive").get<bool>();
     const bool joint=spec.count("preview_gate")!=0;
@@ -216,12 +312,16 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
     const std::array<std::string,3> names{{"Drone1","Drone2","Drone3"}};
     for (std::size_t i=0;i<(study ? 1u : names.size());++i)
         require(rpc.call("falconFeatureInitialize",names[i],
-                         (study ? study_config.at("layout") : spec.at("layout")).dump(),
-                         std::uint64_t(clock.server_cutoff(study ? origin : origin-200*ms)),
+                         (burst ? fleet.at("layout") : study ? study_config.at("layout") : spec.at("layout")).dump(),
+                         std::uint64_t(clock.server_cutoff(study || burst ? origin : origin-200*ms)),
+                         burst ? fleet.at("starts").at(i).get<double>() :
                          study ? study_config.at("reference_start_s").get<double>() : 0.).as<bool>(),
                 "initialization failed");
     std::vector<Cell> schedule;
-    if (study) {
+    if (burst) {
+        require(!adaptive && !timing && !joint && !study,"use plain fixed spec with fleet burst");
+        schedule=burst_table(origin,-1);
+    } else if (study) {
         // Both arms return to the same calendar at 540 ms. The fast arm
         // contributes four consecutive 135 ms intervals inside that window.
         for (Ns t=0;t<=1440*ms;t+=(t<540*ms || period_ms==216 ? period_ms*ms : period)) {
@@ -243,12 +343,18 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
     const auto baseline=schedule;
     const Cell change=baseline[change_index];
     const Edit edit{change,{change.vehicle,change.begin,change.begin+2*ms,change.end,11}};
-    require(edit.static_fit(),"precomputed configuration does not fit its reservation");
+    require(burst || edit.static_fit(),"precomputed configuration does not fit its reservation");
     std::array<std::uint64_t,3> versions{};
     std::array<Ns,3> last_adoption{};
     Json decisions=Json::array(), requests=Json::array();
     auto relative=[&](Ns t){return t-origin;};
+    const auto route=burst ? f::Trajectory::from_layout(fleet.at("layout")) : f::Trajectory{};
+    int spent_us=0;
     for (std::size_t index=0;index<schedule.size();++index) {
+        if (burst && index==3) {
+            until(origin+150*ms);
+            decisions.push_back(select_burst(rpc,fleet,clock,origin,names,versions,route,schedule));
+        }
         if (joint && index==change_index)
             decisions.push_back(inspect_pair(rpc,adaptive,schedule,names,versions,clock,
                                             spec.at("preview_gate"),origin));
@@ -272,12 +378,13 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
         until(cell.release);
         const Ns input_limit=std::min(cell.end-10*ms,cell.release+22*ms);
         const auto id=std::uint64_t(index+1);
-        const auto& original=baseline[study ? index : index/names.size()*names.size()+std::size_t(cell.vehicle)];
+        const auto& original=burst ? cell : baseline[study ? index : index/names.size()*names.size()+std::size_t(cell.vehicle)];
         const bool delayed_slot=timing && int(index/names.size())==intervention_round && cell.vehicle==1;
         Json row={{"index",index},{"vehicle",name},{"reserved_begin_ns",relative(cell.begin)},
                   {"reserved_end_ns",relative(cell.end)},{"release_ns",relative(cell.release)},
                   {"original_release_ns",relative(original.release)},{"model",cell.model},
                   {"tag",id},{"previous_tag",version}};
+        if (burst) row.erase("original_release_ns"); // Extra call has no baseline counterpart.
         Sample sample{};
         while (now()<input_limit) {
             if (read_sample(rpc,name,version,sample) && clock.earliest(sample.stamp)>=cell.release &&
@@ -298,18 +405,22 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
         row["sample_server_ns"]=sample.stamp;
         row["position"]=sample.position;
         row["velocity"]=sample.velocity;
-        if (study) row["quaternion"]=sample.quaternion;
+        if (study || burst) row["quaternion"]=sample.quaternion;
         row["cutoff_ns"]=relative(cutoff);
         if (ready+8*ms>=cutoff) {
             row["status"]="late_before_dpu"; requests.push_back(row); break;
         }
         const auto& input=delayed_slot && freeze ? fixed_input : sample.raw;
+        if (burst && spent_us+model5_reserve_us>fleet.at("budget_us").get<int>()) {
+            row["status"]="dpu_budget_exhausted"; requests.push_back(row); break;
+        }
         const auto output=dpu.infer(cell.model,input);
         const auto dpu_done=now();
         row["dpu_start_ns"]=relative(ready);
         row["dpu_done_ns"]=relative(dpu_done);
         row["dpu_reported_us"]=output.end_us-output.start_us;
-        if (study) row["dpu_run_us"]=output.run_end_us-output.run_start_us;
+        if (study || burst) row["dpu_run_us"]=output.run_end_us-output.run_start_us;
+        if (burst) spent_us+=int(output.run_end_us-output.run_start_us);
         row["dpu_status"]=output.status;
         if (delayed_slot)
             row["timing_intervention"]={{"delay_ms",delay_ms},{"raw237",input},{"frozen",freeze}};
@@ -326,6 +437,7 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
         // Identical command-send target for both model sizes. Start looking
         // for a fresh input at the same release in both arms.
         if (study) until(cell.release+20*ms);
+        if (burst) until(cell.release+8*ms);
         row["command_send_ns"]=relative(now());
         if (now()>=cutoff) {
             row["status"]="late_after_intervention"; requests.push_back(row); break;
@@ -353,7 +465,7 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
         row["status"]="adopted";
         requests.push_back(row);
     }
-    if (study) until(origin+1440*ms);
+    if (study || burst) until(origin+1440*ms);
     const auto final_clock=calibrate(rpc);
     const bool clocks_consistent=std::max(clock.low,final_clock.low)<=std::min(clock.high,final_clock.high);
     return {{"adaptive",adaptive},{"joint",joint},{"timing",timing},{"clock_consistent",clocks_consistent},
@@ -377,7 +489,9 @@ int main(int argc,char** argv) {
         std::string go;
         require(bool(std::getline(std::cin,go)) && (go=="GO" || go.compare(0,3,"GO ")==0),
                 "missing GO from simulator driver");
-        if (go.compare(0,9,"GO STUDY ")==0)
+        if (go.compare(0,9,"GO BURST ")==0)
+            spec["fleet_burst"]=Json::parse(go.substr(9));
+        else if (go.compare(0,9,"GO STUDY ")==0)
             spec["single_study"]=Json::parse(go.substr(9));
         else if (go.size()>3) spec["timing_intervention"]=Json::parse(go.substr(3));
         std::cout << run(rpc,spec,dpu).dump() << std::endl;

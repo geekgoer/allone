@@ -8,8 +8,6 @@ import shlex
 import subprocess
 from time import sleep
 
-import airsim
-
 from .probe_blocks import LocalRpc
 
 
@@ -111,6 +109,8 @@ def passage_metrics(requests, gate):
 
 
 def trial(args, client, adaptive, name, intervention=None):
+    import airsim
+
     spec = args.remote_dir.rstrip('/') + ('/adaptive.json' if adaptive else '/fixed.json')
     with (args.output / f'{name}.log').open('w', encoding='utf-8') as stderr:
         with subprocess.Popen(remote(args, spec), encoding='utf-8', stdin=subprocess.PIPE,
@@ -228,6 +228,8 @@ def paired_timing(args, client):
 
 
 def main():
+    import airsim
+
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--sim-host', default='192.168.77.1')
     p.add_argument('--port', type=int, default=41593)
