@@ -60,19 +60,22 @@ struct Sample {
     f::Quat quaternion;
 };
 
-bool read_sample(rpc::client& rpc, const std::string& vehicle, std::uint64_t expected, Sample& sample) {
+bool read_sample(rpc::client& rpc, const std::string& vehicle, std::uint64_t expected, Sample& sample,
+                 std::uint64_t alternate=0) {
     Json packet;
     try {
         packet=Json::parse(rpc.call("falconFeatureRead",vehicle).as<std::string>());
     } catch (const rpc::timeout&) {
         return false; // Caller records an expired sample or missing adoption.
     }
-    if (packet.is_null() || packet.at("applied_id").get<std::uint64_t>()!=expected) return false;
+    if (packet.is_null()) return false;
+    const auto seen=packet.at("applied_id").get<std::uint64_t>();
+    if (seen!=expected && (!alternate || seen!=alternate)) return false;
     require(packet.at("vehicle")==vehicle && packet.at("raw237").size()==237,"invalid RAW237 identity");
-    sample.id=expected;
+    sample.id=seen;
     sample.stamp=packet.at("sample_ns").get<Ns>();
     sample.adopted=packet.at("adopted_ns").get<Ns>();
-    require(sample.stamp>=sample.adopted && (expected==0)==(sample.adopted==0),"invalid adoption stamp");
+    require(sample.stamp>=sample.adopted && (seen==0)==(sample.adopted==0),"invalid adoption stamp");
     const auto& features=packet.at("raw237");
     for (std::size_t i=0;i<sample.raw.size();++i) {
         sample.raw[i]=features.at(i).get<float>();
@@ -472,6 +475,159 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
         {"clock_offset_ns",{clock.low,clock.high}},{"final_clock_offset_ns",{final_clock.low,final_clock.high}},
         {"requests",requests},{"decisions",decisions},{"dpu",dpu.identity()}};
 }
+// Frozen A/B calendars share this release-ordered executor. Adoption receipts
+// may arrive when collecting the next input for the same aircraft.
+Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdpu::LocalDpu& dpu) {
+    const auto clock=calibrate(rpc);
+    const Ns origin=now()+110*ms;
+    const Ns horizon=config.at("duration_ms").get<Ns>()*ms;
+    const Ns response=config.at("deadline_ms").get<Ns>()*ms;
+    const int budget=config.at("budget_us"), reserve=config.at("cost_us");
+    const auto calibration=f::Calibration::from_json(spec.at("calibration"));
+    const std::array<std::string,3> vehicles{{"Drone1","Drone2","Drone3"}};
+    const auto& calendar=config.at("jobs");
+    require(horizon==24000*ms && response==55*ms && budget>0 && reserve>0 &&
+            !calendar.empty() && calendar.size()<=std::size_t(budget/reserve),"bad full-route budget or horizon");
+    Ns previous_release=-1;
+    int previous_priority=-1;
+    for (const auto& job:calendar) {
+        const auto release=job.at("release_ms").get<Ns>()*ms;
+        const int priority=job.at("priority");
+        require(priority>=0 && priority<3 && job.at("vehicle")==vehicles[priority] && job.at("model")==5 &&
+                release>=0 && release<horizon && (release>previous_release ||
+                (release==previous_release && priority>previous_priority)),"malformed release calendar");
+        previous_release=release; previous_priority=priority;
+    }
+    for (std::size_t i=0;i<vehicles.size();++i)
+        require(rpc.call("falconFeatureInitialize",vehicles[i],config.at("layouts").at(i).dump(),
+                         std::uint64_t(clock.server_cutoff(origin)),0.).as<bool>(),"route initialization failed");
+
+    rpc.set_timeout(12);
+    std::array<std::uint64_t,3> version{}, pending{};
+    std::array<Ns,3> adopted{};
+    Json rows=Json::array();
+    int spent=0;
+    auto rel=[&](Ns stamp){return stamp-origin;};
+    auto reconcile=[&](int plane, const Sample& sample) {
+        if (!pending[plane] || sample.id!=pending[plane]) return;
+        auto& row=rows.at(sample.id-1);
+        const Ns upper=rel(clock.latest(sample.adopted));
+        row["adopt_server_ns"]=sample.adopted;
+        row["adoption_upper_ns"]=upper;
+        row["receipt_ns"]=rel(now());
+        row["status"]=upper<=row.at("cutoff_ns").get<Ns>() ? "adopted" : "adopted_late";
+        version[plane]=sample.id;
+        adopted[plane]=sample.adopted;
+        pending[plane]=0;
+    };
+    for (const auto& job:calendar) {
+        const int plane=job.at("priority");
+        const Ns release=origin+job.at("release_ms").get<Ns>()*ms;
+        const auto tag=std::uint64_t(rows.size()+1);
+        const auto& name=vehicles[plane];
+        until(release);
+        Json row=job;
+        row["tag"]=tag;
+        row["release_ns"]=rel(release);
+        row["dispatch_ns"]=rel(now());
+        Sample sample{};
+        bool ready=false;
+        // One command may be unconfirmed locally. Match either known version
+        // until its original deadline is past and the fresh sample identifies it.
+        while (now()<release+response-7*ms) {
+            if (read_sample(rpc,name,version[plane],sample,pending[plane])) {
+                reconcile(plane,sample);
+                if (clock.earliest(sample.stamp)>=release && clock.latest(sample.stamp)<=now() &&
+                    now()<release+response-7*ms) {
+                    ready=true;
+                    if (pending[plane]) pending[plane]=0;
+                    break;
+                }
+            }
+            until(now()+ms);
+        }
+        row["previous_tag"]=version[plane];
+        if (!ready) {
+            row["status"]="missing_or_late_sample";
+            rows.push_back(row);
+            continue;
+        }
+        const auto cutoff=std::min(release+response,clock.earliest(sample.stamp)+freshness);
+        row["ready_ns"]=rel(now());
+        row["sample_server_ns"]=sample.stamp;
+        row["sample_adopted_id"]=sample.id;
+        row["position"]=sample.position;
+        row["velocity"]=sample.velocity;
+        row["quaternion"]=sample.quaternion;
+        row["cutoff_ns"]=rel(cutoff);
+        if (adopted[plane] && clock.latest(sample.stamp)-clock.earliest(adopted[plane])>400*ms) {
+            row["status"]="hold_expired";
+            rows.push_back(row);
+            continue;
+        }
+        if (now()+5*ms>=cutoff || spent+reserve>budget) {
+            row["status"]=spent+reserve>budget ? "dpu_budget_exhausted" : "late_before_dpu";
+            rows.push_back(row);
+            continue;
+        }
+        row["dpu_start_ns"]=rel(now());
+        const auto output=dpu.infer(5,sample.raw);
+        row["dpu_done_ns"]=rel(now());
+        row["dpu_status"]=output.status;
+        const auto run_us=output.run_end_us-output.run_start_us;
+        spent+=int(run_us);
+        row["dpu_run_us"]=run_us;
+        if (output.status!=0 || now()>=cutoff) {
+            row["status"]=output.status ? "inference_rejected" : "late_after_dpu";
+            row["rejected_channels"]=output.rejected_channels;
+            rows.push_back(row);
+            continue;
+        }
+        f::Control physical;
+        std::copy_n(output.output.begin(),physical.size(),physical.begin());
+        const auto u=f::native_rpc_command(f::prepare_live_command(physical,calibration));
+        row["command_send_ns"]=rel(now());
+        bool accepted=false, unknown=false;
+        try {
+            accepted=rpc.call("falconFeatureCommand",name,tag,version[plane],
+                std::uint64_t(clock.server_cutoff(cutoff)),static_cast<float>(u.roll_rate),
+                static_cast<float>(u.pitch_rate),static_cast<float>(u.yaw_rate),
+                static_cast<float>(u.throttle)).as<bool>();
+        } catch (const rpc::timeout&) {unknown=true;}
+        row["command_rpc_return_ns"]=rel(now());
+        row["receiver_accepted"]=unknown ? Json(nullptr) : Json(accepted);
+        row["status"]=accepted || unknown ? "adoption_unknown" : "command_rejected";
+        rows.push_back(row);
+        if (accepted || unknown) {
+            pending[plane]=tag;
+            // An immediate lightweight use of the existing snapshot RPC.
+            // If it is too soon, the next matching input can resolve adoption.
+            if (read_sample(rpc,name,tag,sample)) reconcile(plane,sample);
+        }
+    }
+    // There is no next release to carry the last receipt. Read those
+    // proofs while SimpleFlight's 250 ms feature command is still active.
+    // This happens after every planned control release.
+    until(origin+horizon+20*ms);
+    for (int i=0;i<3;++i) if (pending[i]) {
+        Sample receipt{};
+        if (read_sample(rpc,vehicles[i],pending[i],receipt)) reconcile(i,receipt);
+    }
+    until(origin+horizon+100*ms);
+    rpc.set_timeout(50);
+    Json final_clock=nullptr;
+    bool consistent=false;
+    try {
+        const auto last=calibrate(rpc);
+        final_clock={last.low,last.high};
+        consistent=std::max(clock.low,last.low)<=std::min(clock.high,last.high);
+    } catch (const std::exception&) {
+        // Keep the completed experiment raw events if the trailing probe fails.
+    }
+    return {{"clock_consistent",consistent},{"clock_offset_ns",{clock.low,clock.high}},
+            {"final_clock_offset_ns",final_clock},{"server_origin_ns",clock.server_cutoff(origin)},
+            {"requests",rows},{"dpu",dpu.identity()},{"dpu_us",spent}};
+}
 } // namespace
 
 int main(int argc,char** argv) {
@@ -489,6 +645,10 @@ int main(int argc,char** argv) {
         std::string go;
         require(bool(std::getline(std::cin,go)) && (go=="GO" || go.compare(0,3,"GO ")==0),
                 "missing GO from simulator driver");
+        if (go.compare(0,9,"GO ROUTE ")==0) {
+            std::cout<<run_full_route(rpc,Json::parse(go.substr(9)),spec,dpu).dump()<<std::endl;
+            return 0;
+        }
         if (go.compare(0,9,"GO BURST ")==0)
             spec["fleet_burst"]=Json::parse(go.substr(9));
         else if (go.compare(0,9,"GO STUDY ")==0)

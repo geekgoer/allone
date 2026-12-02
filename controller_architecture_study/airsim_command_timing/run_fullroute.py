@@ -1,0 +1,269 @@
+"""Run or replay frozen whole-route A/B calendars; C uses a separate experiment."""
+
+import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+import csv
+import hashlib
+import json
+from math import dist
+from pathlib import Path
+from statistics import median
+import subprocess
+from threading import Event
+
+import numpy as np
+
+from gate_route import segment_gate_crossing
+from gate_visualization import spawn_gate_sequences
+from .run_central_admission import VEHICLES, remote
+from .run_single_dnn_actions import collect
+from .fullroute_plan import COST_US, DEADLINE_MS, MAIN_CALLS, WIDE_CALLS, gates, reference, write_json
+
+
+def read(path):
+    return json.loads(path.read_text(encoding='utf-8'))
+
+
+def jobs(path):
+    with path.open(encoding='utf-8',newline='') as f:
+        return [dict(vehicle=row.pop('vehicle'),**{key:int(value) for key,value in row.items()})
+                for row in csv.DictReader(f)]
+
+
+def track_metrics(track, case, plane, origin):
+    def margin(crossing):
+        horizontal=(case['width_m']-case['bar_m'])/2-abs(crossing.lateral_offset)
+        vertical=(case['height_m']-case['bar_m'])/2-abs(crossing.vertical_offset)
+        return min(horizontal,vertical)-case['body_plus_margin_m']
+
+    positions = [row['position'] for row in track]
+    marks=[]
+    for gate in gates(case,plane):
+        cross=next((c for a,b in zip(positions,positions[1:]) if (c:=segment_gate_crossing(a,b,gate))),None)
+        marks.append(None if cross is None else margin(cross))
+    report=dict(gates=len(marks), plane_crossings=sum(m is not None for m in marks),
+                margin_by_gate_m=marks, min_margin_m=min((m for m in marks if m is not None),default=None),
+                contacts=sorted({r['collision'] for r in track if r['collision']}), samples=len(track),
+                rmse_m=None, bend_rmse_m=None, cross_track_rmse_m=None, bend_cross_track_rmse_m=None)
+    if len(track)<2 or origin is None:
+        return report
+    times=(np.array([r['host_ns'] for r in track],dtype=np.int64)-origin)*1e-9
+    duration=case['duration_ms']/1000
+    # Sample all strategies on the same time grid. Large holes remain unknown.
+    query=np.arange(0,duration,.05)
+    right=np.searchsorted(times,query)
+    if np.any(right==0) or np.any(right==len(times)) or max(times[right]-times[right-1])>.25:
+        return report
+    interp=np.column_stack([np.interp(query,times,xyz) for xyz in np.asarray(positions).T])
+    ref=np.array([reference(case['layouts'][plane],t) for t in query])
+    offset=interp-ref
+    err=np.linalg.norm(offset,axis=1)
+    tangent=np.array([reference(case['layouts'][plane],t,1)[:2] for t in query])
+    side=tangent[:,::-1]*np.array([-1,1])
+    cross_track=np.sum(offset[:,:2]*side,axis=1)/np.linalg.norm(tangent,axis=1)
+    bends=np.logical_or.reduce([(query>=a)&(query<b) for a,b in case['bends'][plane]])
+    report.update(rmse_m=float(np.sqrt(np.mean(err**2))),bend_rmse_m=float(np.sqrt(np.mean(err[bends]**2))),
+                  cross_track_rmse_m=float(np.sqrt(np.mean(cross_track**2))),
+                  bend_cross_track_rmse_m=float(np.sqrt(np.mean(cross_track[bends]**2))))
+    return report
+
+
+def summarize(folder):
+    cfg=read(folder/'config.json')
+    case, calendar=cfg['case'],cfg['jobs']
+    raw=read(folder/'result.json') if (folder/'result.json').is_file() else {}
+    tracks=read(folder/'tracks.json') if (folder/'tracks.json').is_file() else {}
+    origin=raw.get('server_origin_ns')
+    metrics={name:track_metrics(tracks.get(name,[]),case,i,origin) for i,name in enumerate(VEHICLES)}
+    rows=raw.get('requests',[])
+    assert len(rows)<=len(calendar)
+    assert all(r['tag']==i+1 and all(r[key]==value for key,value in job.items())
+               for i,(r,job) in enumerate(zip(rows,calendar)))
+    dpu_us=sum(r.get('dpu_run_us',0) for r in rows) if raw else None
+    assert dpu_us==raw.get('dpu_us')
+    def peak_dpu(window_ms):
+        jobs_with_cost=[(r['dpu_start_ns'],r['dpu_run_us']) for r in rows if 'dpu_run_us' in r]
+        window=window_ms*1_000_000
+        return max((sum(max(0,min(start+cost*1000,t+window)-max(start,t))
+                         for start,cost in jobs_with_cost)//1000
+                    for t,_ in jobs_with_cost),default=0)
+    delivered=sum(r['status']=='adopted' for r in rows)
+    crossings=sum(m['plane_crossings'] for m in metrics.values())
+    total_gates=sum(m['gates'] for m in metrics.values())
+    status=Counter(r['status'] for r in rows)
+    if len(rows)<len(calendar):
+        status['unobserved']=len(calendar)-len(rows)
+    complete=(crossings==total_gates and all(not m['contacts'] for m in metrics.values()))
+    timing=bool(raw.get('clock_consistent') and delivered==len(calendar) and dpu_us<=cfg['budget_us'])
+    qualified=(complete and timing and all(m['rmse_m'] is not None for m in metrics.values()))
+    return dict(total_gates=total_gates, plane_crossings=crossings, complete=complete,
+                timing=timing, qualified=qualified, dpu_us=dpu_us, peak_1s_dpu_us=peak_dpu(1000) if raw else None,
+                planned=len(calendar), adopted=delivered, status=dict(status), aircraft=metrics,
+                min_margin_m=min(m['min_margin_m'] for m in metrics.values()) if complete else None,
+                rmse_m=float(np.sqrt(np.mean([m['rmse_m']**2 for m in metrics.values()]))) if qualified else None,
+                error=read(folder/'failure.json').get('error') if (folder/'failure.json').exists() else None)
+
+
+def fly(args, client, folder, case, calendar, budget):
+    import airsim
+
+    folder.mkdir()
+    cfg=dict(layouts=case['layouts'],jobs=calendar,budget_us=budget,cost_us=COST_US,
+             duration_ms=case['duration_ms'],deadline_ms=DEADLINE_MS)
+    write_json(folder/'config.json',dict(case=case,binary=args.binary,**cfg))
+    with (folder/'board.log').open('w',encoding='utf-8') as err, subprocess.Popen(
+            remote(args,args.remote_dir+'/fixed.json'),stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+            stderr=err,encoding='utf-8') as board:
+        try:
+            board.stdin.reconfigure(newline='\n')
+            if not any(line.strip()=='{"ready":true}' for line in board.stdout):
+                raise RuntimeError('board exited before READY')
+            client.reset()
+            client.simPause(False)
+            for name in VEHICLES:
+                client.enableApiControl(True,vehicle_name=name)
+                if not client.armDisarm(True,vehicle_name=name):
+                    raise RuntimeError('arming failed for '+name)
+            for lift in [client.takeoffAsync(timeout_sec=6,vehicle_name=v) for v in VEHICLES]:
+                lift.join()
+            with spawn_gate_sequences(client,{v:list(gates(case,i)) for i,v in enumerate(VEHICLES)},
+                    width=case['width_m'],height=case['height_m'],thickness=case['bar_m'],
+                    object_prefix='FullRoute_',vehicle_world_offsets=dict(zip(VEHICLES,case['offsets']))) as frame:
+                objects=[]
+                for bar in frame.objects:
+                    p=client.simGetObjectPose(bar.name).position
+                    position=[p.x_val,p.y_val,p.z_val]
+                    if not dist(position,bar.position)<=.025:
+                        raise RuntimeError('gate pose mismatch '+bar.name)
+                    objects.append(dict(name=bar.name,position=position,scale=list(bar.scale)))
+                write_json(folder/'gates.json',objects)
+                client.simPause(True)
+                for i,name in enumerate(VEHICLES):
+                    initial=airsim.KinematicsState()
+                    initial.position=airsim.Vector3r(*(float(x) for x in reference(case['layouts'][i],0)))
+                    initial.linear_velocity=airsim.Vector3r(*(float(x) for x in reference(case['layouts'][i],0,1)))
+                    client.simSetKinematics(initial,True,vehicle_name=name)
+                stop=Event()
+                with ThreadPoolExecutor(max_workers=3) as pool:
+                    futures=[pool.submit(collect,stop,args.sim_host,args.port,v) for v in VEHICLES]
+                    try:
+                        client.simPause(False)
+                        stdout,_=board.communicate(input='GO ROUTE '+json.dumps(cfg)+'\n',timeout=38)
+                    except subprocess.TimeoutExpired:
+                        board.kill()
+                        stdout,_=board.communicate()
+                    finally:
+                        stop.set()
+                        client.simPause(True)
+                tracks={}
+                for name,future in zip(VEHICLES,futures):
+                    try:
+                        tracks[name]=future.result()
+                    except Exception as e:
+                        (folder/f'{name}_trace_error.txt').write_text(repr(e),encoding='utf-8')
+                write_json(folder/'tracks.json',tracks)
+                (folder/'board.stdout').write_text(stdout,encoding='utf-8')
+                if board.returncode or not stdout.strip():
+                    raise RuntimeError(f'board command exited {board.returncode}')
+                write_json(folder/'result.json',json.loads(stdout.splitlines()[-1]))
+        finally:
+            if board.poll() is None:
+                board.kill()
+
+
+def freeze_selection(folder, result):
+    """Use development flights only. Freeze the criteria even if none qualifies."""
+    ranked={}
+    for arm in ('a','b'):
+        ranked[arm]=[]
+        for name in sorted({key.split('__')[0] for key in result if key.startswith(arm)}):
+            rows=[row for key,row in result.items() if key.startswith(name+'__')]
+            passed=[r for r in rows if r['qualified']]
+            if passed and sum(r['dpu_us']<=MAIN_CALLS*COST_US for r in passed)==len(passed):
+                ranked[arm].append((len(passed)/len(rows),median(r['min_margin_m'] for r in passed),
+                                    -median(r['rmse_m'] for r in passed),name))
+    repeated=[r for name,r in result.items() if name.startswith('a165__') and r['qualified']]
+    net_spread=np.ptp([r['min_margin_m'] for r in repeated]) if len(repeated)>=3 else None
+    rmse_spread=np.ptp([r['rmse_m'] for r in repeated]) if len(repeated)>=3 else None
+    best_a=max(ranked['a'],default=None)
+    # B may keep the best A if dividing updates across the bends loses value.
+    best_b=max(ranked['b'],default=None)
+    fallback=max(ranked['b']+([best_a] if best_a else []),default=None)
+    chosen=dict(a=best_a[-1] if best_a else None,b=best_b[-1] if best_b else None,
+                net_tolerance_m=max(.01,float(net_spread)) if net_spread is not None else None,
+                rmse_tolerance_m=max(.01,float(rmse_spread)) if rmse_spread is not None else None,
+                b_preferred_or_fallback=fallback[-1] if fallback else None,
+                spent_tolerance_fraction=.05,same_table_passes=len(repeated),ranking=ranked)
+    write_json(folder/'selection.json',chosen)
+    return chosen
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--freeze',type=Path,required=True)
+    p.add_argument('--output',type=Path,required=True)
+    p.add_argument('--suite',choices=('smoke','development','heldout','replay'),required=True)
+    p.add_argument('--selection',type=Path)
+    p.add_argument('--binary')
+    p.add_argument('--remote-dir',default='/home/root/tcs_dnn_actions_20261201_001/validated')
+    p.add_argument('--sim-host',default='192.168.77.1')
+    p.add_argument('--port',type=int,default=41593)
+    p.add_argument('--jump',default='vitis-vm')
+    p.add_argument('--board',default='axu3egb')
+    args=p.parse_args()
+    if args.suite=='replay':
+        print(json.dumps({d.name:summarize(d) for d in sorted(args.output.iterdir())
+                          if d.is_dir() and (d/'config.json').exists()},indent=2))
+        return
+    import airsim
+
+    if not args.binary:
+        p.error('real board suite needs --binary')
+    for name,digest in read(args.freeze/'sha256.json').items():
+        if hashlib.sha256((args.freeze/name).read_bytes()).hexdigest()!=digest:
+            raise ValueError('modified frozen plan '+name)
+    case=read(args.freeze/'route.json')
+    candidates=read(args.freeze/'candidates.json')
+    if args.suite=='smoke':
+        schedule=[('a165__1','a165',MAIN_CALLS)]
+    elif args.suite=='development':
+        schedule=[(f'a165__{k}','a165',MAIN_CALLS) for k in range(1,4)]
+        schedule.extend((f'{name}__1',name,MAIN_CALLS)
+                        for name,row in candidates.items() if name!='a165' and row['eligible'])
+        schedule.append(('a135_wide__1','a135',WIDE_CALLS))
+    else:
+        selection=read(args.selection) if args.selection else {}
+        if not all(selection.get(k) for k in ('a','b','net_tolerance_m','rmse_tolerance_m')):
+            p.error('heldout requires frozen successful development and three qualified a165 repeats')
+        schedule=[(f'pair_{k:02}_{arm}',selection[arm],MAIN_CALLS) for k in range(1,7)
+                  for arm in ('a','b')[::1 if k%2 else -1]]
+        schedule.append(('wide_reference','a135',WIDE_CALLS))
+    args.output.mkdir(parents=True)
+    write_json(args.output/'matrix.json',schedule)
+    if args.suite=='heldout':
+        write_json(args.output/'frozen_selection.json',selection)
+        for arm in ('a','b'):
+            planned=(args.freeze/f'{selection[arm]}.csv').read_bytes()
+            (args.output/f'{arm.upper()}_releases.csv').write_bytes(planned)
+    client=airsim.MultirotorClient(ip=args.sim_host,port=args.port,timeout_value=8)
+    if not client.ping():
+        raise RuntimeError('isolated Blocks unavailable')
+    results={}
+    for trial,name,cap in schedule:
+        path=args.output/trial
+        try:
+            fly(args,client,path,case,jobs(args.freeze/f'{name}.csv'),cap*COST_US)
+        except Exception as e:
+            write_json(path/'failure.json',dict(error=repr(e)))
+        results[trial]=summarize(path)
+        row=results[trial]
+        print(trial,row['plane_crossings'],row['adopted'],row['planned'],row['status'],row['dpu_us'],flush=True)
+        write_json(args.output/'summary.json',results)
+    if args.suite=='development':
+        ranked={name:r for name,r in results.items() if not name.startswith('a135_wide')}
+        freeze_selection(args.output,ranked)
+
+
+if __name__=='__main__':
+    main()
