@@ -15,12 +15,12 @@
 
 | 查什么 | 从哪里开始 |
 | --- | --- |
-| 两架状态从哪读，何时决定及安装 | [PS 的 inspect_pair](../airsim_command_timing/ps_central_admission.cpp#L83) |
-| 安装之后实际执行哪个模型、向哪架发命令 | [PS 的 run](../airsim_command_timing/ps_central_admission.cpp#L178) |
-| 特征编码、前序编号、滞留命令和过期检查 | [机载采样接口](../airsim_command_timing/feature_telemetry.hpp#L16) |
-| 实际采用记录何时生成，60 ms 看门狗为何调整 | [独立 Blocks 生成器](../airsim_command_timing/prepare_feature_blocks.py#L11) |
-| 如何抽取对照、计算截面偏差、配对同一条命令 | [Windows 试验驱动](../airsim_command_timing/run_central_admission.py#L41) |
-| 历史日志中全队信息不齐、局部方案是否有空位 | [状态可用窗口](../ps_planner_repair/audit_local_snapshot.py) · [局部改期回放](../ps_planner_repair/replay_local_admission.py) |
+| 两架状态从哪读，何时决定及安装 | [PS 的 inspect_pair](../../controller_architecture_study/airsim_command_timing/ps_central_admission.cpp#L83) |
+| 安装之后实际执行哪个模型、向哪架发命令 | [PS 的 run](../../controller_architecture_study/airsim_command_timing/ps_central_admission.cpp#L178) |
+| 特征编码、前序编号、滞留命令和过期检查 | [机载采样接口](../../controller_architecture_study/airsim_command_timing/feature_telemetry.hpp#L16) |
+| 实际采用记录何时生成，60 ms 看门狗为何调整 | [独立 Blocks 生成器](../../controller_architecture_study/airsim_command_timing/prepare_feature_blocks.py#L11) |
+| 如何抽取对照、计算截面偏差、配对同一条命令 | [Windows 试验驱动](../../controller_architecture_study/airsim_command_timing/run_central_admission.py#L41) |
+| 历史日志中全队信息不齐、局部方案是否有空位 | [状态可用窗口](../../controller_architecture_study/ps_planner_repair/audit_local_snapshot.py) · [局部改期回放](../../controller_architecture_study/ps_planner_repair/replay_local_admission.py) |
 
 ## 2. 四步实现和应看到的结果
 
@@ -31,7 +31,7 @@
 | **C. 状态触发联合切换**  `6bbb4d9` | 从局部位置和速度得到预测横向偏差，选择一个候选并检查它能否排进两机共同预留。 | 两固定两动态共 84/84 在各自预留内采用。动态两轮都只读 Drone1、Drone2，Drone2 的间隔 180→137 ms、模型 5→11，派发 Drone1→Drone2 变为 Drone2→Drone1，其关键命令早 39.63～42.67 ms。Drone3 的 28 条和窗口外后继均按原表执行。 |
 | **D. 同命令早晚试验**  `6d0f624` | 真板用冻结的同一条 RAW237 重跑模型 5。每对只把一条输出延迟约 40 ms。 | 六对共 12 轮，另 2 轮采样，294/294 按预约采用。第 2 次更新延后时，三对横向余量增加 0.83～2.64 cm。第 3 次更新的变化均在 0.33 cm 内，方向不一致。 |
 
-历史回放中的 2 ms 准备和 1 ms 决策是试验假设，固定了旧日志中的 DPU 占用。四轮十二机共有 19,993 次规划唤醒、93 份原全队快照。用事先固定的轮换规则抽取两架时，有 9,500 个唤醒点具备两架各自的匹配证据且原全队快照缺失。它计的是状态可用性，真实安装要另看资源和提交时限。[历史回放报告](Route-B局部改期历史回放_20261201.md)
+历史回放中的 2 ms 准备和 1 ms 决策是试验假设，固定了旧日志中的 DPU 占用。四轮十二机共有 19,993 次规划唤醒、93 份原全队快照。用事先固定的轮换规则抽取两架时，有 9,500 个唤醒点具备两架各自的匹配证据且原全队快照缺失。它计的是状态可用性，真实安装要另看资源和提交时限。[历史回放报告](../../controller_architecture_study/docs/Route-B局部改期历史回放_20261201.md)
 
 ## 3. 请验收哪些证据
 
@@ -68,9 +68,9 @@ Get-FileHash -LiteralPath "$audit/wake_evidence.json","$audit/local_admission.js
 - **实际联合切换。** 看两条实际任务 `requests[6:8]`，以 `vehicle` 认领任务。两动态轮必须按 Drone2、Drone1 执行，且 Drone2 使用模型 11。Drone2 的发布时间由 433 ms 改为 390 ms，相对本机前次发布为 137 ms。还应核对 `finished_ns < release_ns`，以及源码把日志所用的 `cell.model` 传给真实 `dpu.infer()`。
 - **保护其他飞机。** 将固定组与动态组的窗口外任务逐条比对 `vehicle`、`release_ns`、`model` 与 `reserved_begin_ns`、`reserved_end_ns`。所有正式任务还应满足 `dpu_done_ns <= adoption_upper_ns <= cutoff_ns <= reserved_end_ns`，且 `receipt_ns <= reserved_end_ns`、`status == "adopted"`。按 `requests[].previous_tag` 和 `tag` 验证各机命令链。
 - **拒绝分支。** `no_offset/` 应出现 `below_trigger`，`drone1_verified/` 的动态组应发现 Drone1 偏离，却因 `timing_guard` 维持原表。接收端超期和错误前序两项应拒绝。诊断失败 `pilot/` 和早期目标互换 `drone1_crossed/` 均留存，核对时与正式分母分开。
-- **时序和飞行。** 主对照固定组相对设定响应期限晚 12.79、20.88 ms，动态组早 23.30、32.21 ms。响应该期限只是本轮试验口径。相同参考截面的绝对横向偏差约 0.60～0.61 m，未观察到改善。[联合切换报告](Route-B两机局部联合切换实测_20261201.md)
+- **时序和飞行。** 主对照固定组相对设定响应期限晚 12.79、20.88 ms，动态组早 23.30、32.21 ms。响应该期限只是本轮试验口径。相同参考截面的绝对横向偏差约 0.60～0.61 m，未观察到改善。[联合切换报告](../../controller_architecture_study/docs/Route-B两机局部联合切换实测_20261201.md)
 
-单机接线的原件在 `results/central_partial_offload_20261201_002/hold_crossed/`。这里的观测是机载数据与 PS 调度接口初验，可以检查两次提交距新发布时间约 14 ms。独立 Blocks 的看门狗设为 250 ms，以适配试验的 180 ms 周期和 PS 的 240 ms 保持上限。原有 60 ms 超时在 `pilot_validated/` 的失败日志中可见。[单机接线报告](Route-B集中DNN局部安装真板初验_20261201.md)
+单机接线的原件在 `results/central_partial_offload_20261201_002/hold_crossed/`。这里的观测是机载数据与 PS 调度接口初验，可以检查两次提交距新发布时间约 14 ms。独立 Blocks 的看门狗设为 250 ms，以适配试验的 180 ms 周期和 PS 的 240 ms 保持上限。原有 60 ms 超时在 `pilot_validated/` 的失败日志中可见。[单机接线报告](../../controller_architecture_study/docs/Route-B集中DNN局部安装真板初验_20261201.md)
 
 ### C. 按相同指令复核早晚对照
 
@@ -78,7 +78,7 @@ Get-FileHash -LiteralPath "$audit/wake_evidence.json","$audit/local_admission.js
 
 - **相同命令。** 比较两侧 `timing_intervention.raw237`、`physical_output` 和 `command_wire`。同一对三项应完全相同。普通更新仍使用实时样本。两侧全部 21 条任务的模型、顺序、释放和预约应一致。
 - **实际时差。** 对目标任务用 AirSim 同一时钟计算 `(adopt_server_ns - sample_server_ns) / 1e6`，然后求晚组减早组。六对为 38.98～42.06 ms，落在预设的 32～48 ms 区间。状态配对的门槛是位置差 2.5 cm 和速度差 0.12 m/s。
-- **余量复算。** 在 Drone2 的逐次 `requests[].position` 里取跨过 $x=1.05$ m 的相邻两点。横向坐标线性插值，算与 $y=0.15$ m 的绝对偏差。早组偏差减晚组偏差，得到晚组横向余量增加量。该截面是虚拟参考面，未布置碰撞门框。两阶段只有同一初态的三次配对，结论适用范围限于已测条件。[早晚采用报告](Route-B同一DNN命令早晚生效对照_20261201.md)
+- **余量复算。** 在 Drone2 的逐次 `requests[].position` 里取跨过 $x=1.05$ m 的相邻两点。横向坐标线性插值，算与 $y=0.15$ m 的绝对偏差。早组偏差减晚组偏差，得到晚组横向余量增加量。该截面是虚拟参考面，未布置碰撞门框。两阶段只有同一初态的三次配对，结论适用范围限于已测条件。[早晚采用报告](../../controller_architecture_study/docs/Route-B同一DNN命令早晚生效对照_20261201.md)
 
 ## 4. 交给验收 Agent 的材料
 
@@ -92,7 +92,7 @@ Get-FileHash -LiteralPath "$audit/wake_evidence.json","$audit/local_admission.js
 
 ### 快速复跑入口
 
-使用 [协作复现指南](../../docs/协作复现指南.md)中的兼容工具链。独立 Blocks 用 [生成器](../airsim_command_timing/prepare_feature_blocks.py) 和 `configs/airsim_safety_12.json` 生成新的副本。启动 `/Game/FalconEmpty`，端口 `41593`，当前直连方式使 PS 访问 Windows 的 `192.168.77.1`。验收者按自己的环境换地址和路径。
+使用 [协作复现指南](../协作复现指南.md)中的兼容工具链。独立 Blocks 用 [生成器](../../controller_architecture_study/airsim_command_timing/prepare_feature_blocks.py) 和 `configs/airsim_safety_12.json` 生成新的副本。启动 `/Game/FalconEmpty`，端口 `41593`，当前直连方式使 PS 访问 Windows 的 `192.168.77.1`。验收者按自己的环境换地址和路径。
 
 | 已部署二进制 | 板端目录及配置 | SHA-256 |
 | --- | --- | --- |
@@ -114,7 +114,7 @@ $timing = '/home/root/tcs_local_admission_20261201_004'
     --remote-dir $timing --binary "$timing/ps_central_admission" --output "$r/accept_timing_$stamp"
 ```
 
-重编使用 [构建脚本](../airsim_command_timing/build_ps_central_admission.sh) 的六个实参。依次提供板卡 SDK 环境脚本、DNNDK 链接库目录、release001 模型包、rpclib `include/`、带 `source/` 和 `build_deps/` 的 PS 运行包、全新构建目录。联合配置可由驱动的 `--joint --specs-only` 生成，早晚对照配置用 `--timing --specs-only` 生成。定时干预的内容由 Windows 每次通过试验启动行传给 PS。
+重编使用 [构建脚本](../../controller_architecture_study/airsim_command_timing/build_ps_central_admission.sh) 的六个实参。依次提供板卡 SDK 环境脚本、DNNDK 链接库目录、release001 模型包、rpclib `include/`、带 `source/` 和 `build_deps/` 的 PS 运行包、全新构建目录。联合配置可由驱动的 `--joint --specs-only` 生成，早晚对照配置用 `--timing --specs-only` 生成。定时干预的内容由 Windows 每次通过试验启动行传给 PS。
 
 ## 5. 验收到什么程度
 

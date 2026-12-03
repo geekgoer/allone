@@ -25,7 +25,7 @@
 3. 开发场景先用一条包含直段、入弯、出弯与实体门框的短路线。用宽门做连通性检查，再定一档有区分度的正式门宽。选档标准是至少一组合理的及时控制能够通过，同时配对重复中仍能测出过门余量变化。再选一条门距或弯向不同的路线留给正式复验。
 4. 逐机记录同一坐标系下的轨迹、身体净空和门框接触。过门净空用门框内边缘到机体包络的最短余量。穿门点用相邻轨迹样本插值。若只具备中心线偏差，单独报告该指标。未过门时记录碰撞、未到达或超时，以及已通过的门数。
 
-**代码准备。** 现有入口可以直接复跑上一轮短测。下面的阶段化周期、等时换模、实体门框计分和三机正式矩阵，需要在现有驱动上补参数和日志。入口为 [Windows 驱动](../airsim_command_timing/run_central_admission.py) 和 [PS 程序](../airsim_command_timing/ps_central_admission.cpp)。每次运行先把全套设置写进试验元数据。
+**代码准备。** 现有入口可以直接复跑上一轮短测。下面的阶段化周期、等时换模、实体门框计分和三机正式矩阵，需要在现有驱动上补参数和日志。入口为 [Windows 驱动](../../controller_architecture_study/airsim_command_timing/run_central_admission.py) 和 [PS 程序](../../controller_architecture_study/airsim_command_timing/ps_central_admission.cpp)。每次运行先把全套设置写进试验元数据。
 
 ## 第 1 步　单机找出哪些状态值得改配置
 
