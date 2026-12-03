@@ -80,6 +80,14 @@ def summarize(folder):
     metrics={name:track_metrics(tracks.get(name,[]),case,i,origin) for i,name in enumerate(VEHICLES)}
     rows=raw.get('requests',[])
     assert len(rows)<=len(calendar)
+    probe=raw.get('order_probe')
+    if probe and probe['swapped']:
+        assert cfg.get('order_probe')==2 and probe['both_ready']
+        first=next(i for i,job in enumerate(calendar) if job['release_ms']==17310)
+        calendar=calendar.copy()
+        calendar[first:first+2]=reversed(calendar[first:first+2])
+        assert max(probe['ready_drone1_ns'],probe['ready_drone3_ns'])<=probe['decided_ns']
+        assert all(r['ready_ns']<=probe['decided_ns']<=r['dpu_start_ns'] for r in rows[first:first+2])
     assert all(r['tag']==i+1 and all(r[key]==value for key,value in job.items())
                for i,(r,job) in enumerate(zip(rows,calendar)))
     dpu_us=sum(r.get('dpu_run_us',0) for r in rows) if raw else None
@@ -110,12 +118,14 @@ def summarize(folder):
                 error=read(folder/'failure.json').get('error') if (folder/'failure.json').exists() else None)
 
 
-def fly(args, client, folder, case, calendar, budget):
+def fly(args, client, folder, case, calendar, budget, order_probe=0):
     import airsim
 
     folder.mkdir()
     cfg=dict(layouts=case['layouts'],jobs=calendar,budget_us=budget,cost_us=COST_US,
              duration_ms=case['duration_ms'],deadline_ms=DEADLINE_MS)
+    if order_probe:
+        cfg['order_probe']=order_probe
     write_json(folder/'config.json',dict(case=case,binary=args.binary,**cfg))
     with (folder/'board.log').open('w',encoding='utf-8') as err, subprocess.Popen(
             remote(args,args.remote_dir+'/fixed.json'),stdin=subprocess.PIPE,stdout=subprocess.PIPE,
@@ -208,7 +218,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--freeze',type=Path,required=True)
     p.add_argument('--output',type=Path,required=True)
-    p.add_argument('--suite',choices=('smoke','development','heldout','equal_calls','replay'),required=True)
+    p.add_argument('--suite',choices=('smoke','development','heldout','equal_calls','order_probe','replay'),required=True)
     p.add_argument('--selection',type=Path)
     p.add_argument('--binary')
     p.add_argument('--remote-dir',default='/home/root/tcs_dnn_actions_20261201_001/validated')
@@ -231,6 +241,10 @@ def main():
     case=read(args.freeze/'route.json')
     if args.suite=='smoke':
         schedule=[('a165__1','a165',MAIN_CALLS)]
+    elif args.suite=='order_probe':
+        selection=read(args.freeze/'equal_selection.json')
+        schedule=[(f'order_{i:02}_{side}',selection['b'],MAIN_CALLS) for i in range(1,4)
+                  for side in (('keep','swap') if i%2 else ('swap','keep'))]
     elif args.suite=='development':
         candidates=read(args.freeze/'candidates.json')
         schedule=[(f'a165__{k}','a165',MAIN_CALLS) for k in range(1,4)]
@@ -264,8 +278,9 @@ def main():
     results={}
     for trial,name,cap in schedule:
         path=args.output/trial
+        probe={'keep':1,'swap':2}[trial.rsplit('_',1)[1]] if args.suite=='order_probe' else 0
         try:
-            fly(args,client,path,case,jobs(args.freeze/f'{name}.csv'),cap*COST_US)
+            fly(args,client,path,case,jobs(args.freeze/f'{name}.csv'),cap*COST_US,probe)
         except Exception as e:
             write_json(path/'failure.json',dict(error=repr(e)))
         results[trial]=summarize(path)

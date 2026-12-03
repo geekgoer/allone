@@ -485,15 +485,22 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
     const int budget=config.at("budget_us"), reserve=config.at("cost_us");
     const auto calibration=f::Calibration::from_json(spec.at("calibration"));
     const std::array<std::string,3> vehicles{{"Drone1","Drone2","Drone3"}};
-    const auto& calendar=config.at("jobs");
+    auto calendar=config.at("jobs");
+    const int order_probe=config.value("order_probe",0);
+    constexpr Ns probe_release=17310*ms;
+    require(order_probe>=0 && order_probe<=2,"invalid order probe");
     require(horizon==24000*ms && response==55*ms && budget>0 && reserve>0 &&
             !calendar.empty() && calendar.size()<=std::size_t(budget/reserve),"bad full-route budget or horizon");
     Ns previous_release=-1;
     int previous_priority=-1;
+    const auto vehicle_index=[&](const Json& job) {
+        const auto name=job.at("vehicle").get<std::string>();
+        return int(std::find(vehicles.begin(),vehicles.end(),name)-vehicles.begin());
+    };
     for (const auto& job:calendar) {
         const auto release=job.at("release_ms").get<Ns>()*ms;
         const int priority=job.at("priority");
-        require(priority>=0 && priority<3 && job.at("vehicle")==vehicles[priority] && job.at("model")==5 &&
+        require(priority>=0 && priority<3 && vehicle_index(job)<3 && job.at("model")==5 &&
                 release>=0 && release<horizon && (release>previous_release ||
                 (release==previous_release && priority>previous_priority)),"malformed release calendar");
         previous_release=release; previous_priority=priority;
@@ -520,40 +527,69 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
         adopted[plane]=sample.adopted;
         pending[plane]=0;
     };
-    for (const auto& job:calendar) {
-        const int plane=job.at("priority");
-        const Ns release=origin+job.at("release_ms").get<Ns>()*ms;
-        const auto tag=std::uint64_t(rows.size()+1);
+    const auto get_input=[&](int plane,Ns release,Ns input_limit,Sample& sample) {
         const auto& name=vehicles[plane];
-        until(release);
-        Json row=job;
-        row["tag"]=tag;
-        row["release_ns"]=rel(release);
-        row["dispatch_ns"]=rel(now());
-        Sample sample{};
-        bool ready=false;
-        // One command may be unconfirmed locally. Match either known version
-        // until its original deadline is past and the fresh sample identifies it.
-        while (now()<release+response-7*ms) {
+        while (now()<input_limit) {
             if (read_sample(rpc,name,version[plane],sample,pending[plane])) {
                 reconcile(plane,sample);
                 if (clock.earliest(sample.stamp)>=release && clock.latest(sample.stamp)<=now() &&
-                    now()<release+response-7*ms) {
-                    ready=true;
+                    now()<input_limit) {
                     if (pending[plane]) pending[plane]=0;
-                    break;
+                    return true;
                 }
             }
             until(now()+ms);
         }
+        return false;
+    };
+    std::array<Sample,3> prepared{};
+    std::array<Ns,3> prepared_ns{};
+    Json probe=nullptr;
+    for (std::size_t index=0;index<calendar.size();++index) {
+        const Ns release=origin+calendar[index].at("release_ms").get<Ns>()*ms;
+        until(release);
+        if (order_probe && probe.is_null() && release-origin==probe_release) {
+            require(index+1<calendar.size() && calendar[index+1].at("release_ms")==calendar[index].at("release_ms") &&
+                    vehicle_index(calendar[index])==0 && vehicle_index(calendar[index+1])==2,
+                    "frozen probe pair is missing");
+            const Ns began=now();
+            for (int i:{0,2}) {
+                if (get_input(i,release,release+17*ms,prepared[i]))
+                    prepared_ns[i]=now();
+            }
+            const bool both=prepared_ns[0] && prepared_ns[2] &&
+                now()+12*ms<std::min(clock.earliest(prepared[0].stamp),clock.earliest(prepared[2].stamp))+freshness;
+            probe={{"release_ns",rel(release)},{"started_ns",rel(began)},{"decided_ns",rel(now())},
+                   {"ready_drone1_ns",prepared_ns[0] ? Json(rel(prepared_ns[0])) : Json(nullptr)},
+                   {"ready_drone3_ns",prepared_ns[2] ? Json(rel(prepared_ns[2])) : Json(nullptr)},
+                   {"both_ready",both},{"swapped",both && order_probe==2},
+                   {"reason",both ? "two_matching_inputs" : "input_or_path_budget"}};
+            if (both && order_probe==2) std::swap(calendar[index],calendar[index+1]);
+        }
+        const auto& job=calendar[index];
+        const int plane=vehicle_index(job);
+        const auto tag=std::uint64_t(rows.size()+1);
+        const auto& name=vehicles[plane];
+        Json row=job;
+        row["tag"]=tag;
+        row["release_ns"]=rel(release);
+        row["dispatch_ns"]=rel(now());
+        Ns ready_ns=0;
+        Sample sample{};
+        if (release-origin==probe_release && prepared_ns[plane]) {
+            sample=prepared[plane];
+            ready_ns=prepared_ns[plane];
+        } else if (get_input(plane,release,release+response-7*ms,sample)) {
+            ready_ns=now();
+        }
         row["previous_tag"]=version[plane];
-        if (!ready) {
+        if (!ready_ns) {
             row["status"]="missing_or_late_sample";
             rows.push_back(row);
             continue;
         }
         const auto cutoff=std::min(release+response,clock.earliest(sample.stamp)+freshness);
-        row["ready_ns"]=rel(now());
+        row["ready_ns"]=rel(ready_ns);
         row["sample_server_ns"]=sample.stamp;
         row["sample_adopted_id"]=sample.id;
         row["position"]=sample.position;
@@ -626,7 +662,7 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
     }
     return {{"clock_consistent",consistent},{"clock_offset_ns",{clock.low,clock.high}},
             {"final_clock_offset_ns",final_clock},{"server_origin_ns",clock.server_cutoff(origin)},
-            {"requests",rows},{"dpu",dpu.identity()},{"dpu_us",spent}};
+            {"requests",rows},{"dpu",dpu.identity()},{"dpu_us",spent},{"order_probe",probe}};
 }
 } // namespace
 
