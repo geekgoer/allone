@@ -189,7 +189,7 @@ def main():
     p.add_argument('output',type=Path)
     p.add_argument('--runs',type=Path,nargs='+')
     args=p.parse_args()
-    evidence=read(args.evidence)
+    evidence=exit_period.evidence_rows(read(args.evidence))
     folder=args.results/'central_fullroute_20261202_002/heldout'
     runs=[]
     for group in args.runs or [folder]:

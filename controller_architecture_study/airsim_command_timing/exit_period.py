@@ -93,39 +93,57 @@ def cost_account(jobs, t, completed, use_us, model_us):
                 remaining_us=sum(model_us[r['model']] for r in future))
 
 
+def evidence_rows(document):
+    """Accept a historical table or a single row emitted by the flight scorer."""
+    if isinstance(document,dict) and 'context' in document:
+        return [document]
+    if isinstance(document,list) and all(isinstance(row,dict) for row in document):
+        return document
+    raise ValueError('expected a list of action rows or one row with context')
+
+
 def select(*, now, anchor, target, target_obs, peers, evidence, calendar, ledger, budget,
            version_after=None, ledger_after=None, submit=None, extra_us=100, phase='recovery'):
     """Same decision for real recorded events and explicitly synthetic validation."""
     first=anchor+135
     observation=[target_obs,*peers]
-    validity=[s is not None and s['known_ms']<=now and s['version']==s['known_version'] and
-              now-s['sample_ms']<=FRESHNESS and s.get('sample_upper_ms',s['sample_ms'])<=now and
-              0<=now-s['adopt_ms']<=HOLD for s in observation]
+    names=(target,*(name for name in VEHICLES if name!=target))
+    now_submit=now+COMMIT if submit is None else submit
+    def valid_at(s,t):
+        return (s is not None and s['known_ms']<=now and s['version']==s['known_version'] and
+                t-s['sample_ms']<=FRESHNESS and s['adopt_ms']<=s.get('sample_upper_ms',s['sample_ms'])<=now and
+                t-s.get('adopt_lower_ms',s['adopt_ms'])<=HOLD)
+    validity=[valid_at(s,now) for s in observation]
+    validity_at_submit=[valid_at(s,now_submit) for s in observation]
+    def in_range(state,bounds):
+        return state is not None and all(field in state and lo<=state[field]<=hi
+                                         for field,(lo,hi) in bounds.items())
     context=[180,135,5,540,phase,target,anchor]
-    row=next((r for r in evidence if r.get('context')==context and r['admitted'] and target_obs and
-              all(field in target_obs and lo<=target_obs[field]<=hi
-                  for field,(lo,hi) in r['state'].items())),None)
+    row=next((r for r in evidence_rows(evidence) if r.get('context')==context and r['admitted'] and
+              in_range(target_obs,r['state']) and all(in_range(s,r.get('peer_state',{}).get(name,{}))
+                                                     for name,s in zip(names[1:],peers))),None)
     current_ledger=ledger if ledger_after is None else ledger_after
     diagnosis=dict(target=target,anchor_ms=anchor,last_commit_before_ms=first,observations=observation,
-                   state_valid=validity,evidence_matches=row is not None,calendar=calendar,ledger=ledger,
+                   state_valid=validity,state_valid_at_submit=validity_at_submit,
+                   evidence_matches=row is not None,calendar=calendar,ledger=ledger,
                    ledger_at_submit=current_ledger,budget_us=budget,extra_us=extra_us,
                    default_over_budget=sum(current_ledger.values())>budget,
                    assessed_at_ms=now)
-    now_submit=now+COMMIT if submit is None else submit
     diagnosis['submitted_at_ms']=now_submit
     diagnosis['versions_at_submit']=version_after
-    if now+COMMIT>=first or now_submit>=first:
+    if now+COMMIT>=first or not now<=now_submit<first:
         reason='commit_late'
     elif not all(validity):
         reason='state_stale_or_unmatched'
     elif version_after is not None and tuple(s['version'] for s in observation)!=tuple(version_after):
         reason='version_changed'
+    elif not all(validity_at_submit):
+        reason='state_expired_at_submit'
     elif calendar['reason']!='calendar_fits':
         reason=calendar['reason']
     elif sum(current_ledger.values())+extra_us>budget:
         reason='default_over_budget' if sum(current_ledger.values())>budget else 'extra_budget'
     else:
-        names=(target,*(name for name in VEHICLES if name!=target))
         hold_checks={}
         for name,state in zip(names,observation):
             next_slot=next((r for r in calendar['window'] if r['vehicle']==name and r['release_ms']>now),None)

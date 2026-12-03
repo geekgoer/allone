@@ -92,3 +92,29 @@ def test_equal_calls_keeps_frozen_b_and_balances_each_aircraft(tmp_path):
             assert {r['period_ms'] for r in rows}=={172}
     matrix=json.loads((new/'matrix.json').read_bytes())
     assert [row[1] for row in matrix]==['a172','b180_150','b180_150','a172']*3
+def test_exit_period_matches_common_time_and_rejects_post_cut_data():
+    from controller_architecture_study.airsim_command_timing.run_exit_period import aligned_state
+
+    def state(t,x,sign):
+        return dict(host_ns=t,host_begin_ns=t-1,host_end_ns=t+1,position=[x,0,0],
+                    velocity=[1,0,0],quaternion=[sign,0,0,0],sim_ns=1000+t)
+    track=[state(90,0,1),state(110,2,-1)]
+    obs=aligned_state(track,100,120,25)
+    assert obs['position']==[1,0,0] and obs['quaternion']==[1,0,0,0] and obs['sim_ns']==1100
+    assert aligned_state(track,100,110,25) is None
+    assert aligned_state(track,100,120,21) is None
+
+
+def test_exit_period_requires_matching_applied_and_last_sent_version():
+    from controller_architecture_study.airsim_command_timing.run_exit_period import matching_packet
+
+    origin=10**9
+    raw=dict(server_origin_ns=origin,clock_offset_ns=[0,1000000],
+             requests=[dict(vehicle='Drone1',tag=7,command_send_ns=9000000,
+                            adopt_server_ns=origin+10000000,receipt_ns=30000000)])
+    probe=dict(finished_ns=32000000)
+    packet=dict(vehicle='Drone1',valid=True,known_ns=31000000,sample_server_ns=origin+29000000,
+                version=7,last_sent_version=7,adopted_server_ns=origin+10000000)
+    assert matching_packet(raw,probe,packet,55)
+    assert not matching_packet(raw,probe,dict(packet,last_sent_version=8),55)
+    assert not matching_packet(raw,probe,packet,32)

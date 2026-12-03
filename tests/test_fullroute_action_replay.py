@@ -66,7 +66,9 @@ def synthetic_recovery():
                     clash=dict(calendar=blocked),budget=dict(budget=1050),late=dict(submit=7275),
                     changed=dict(version_after=[1,1,2]),no_evidence=dict(evidence=[]),
                     expired=dict(target_obs=dict(packet,adopt_lower_ms=7010)),
-                    new_cost=dict(ledger_after=dict(ledger,completed_us=250)))
+                    new_cost=dict(ledger_after=dict(ledger,completed_us=250)),
+                    stale_at_commit=dict(peers=[dict(packet,sample_ms=7135,adopt_ms=7120),packet]),
+                    fresh_at_commit=dict(target_obs=dict(packet,sample_ms=7137,adopt_ms=7120),evidence=evidence[0]))
     return {k:exit_period.select(**(args|v)) for k,v in variations.items()}
 
 
@@ -79,7 +81,10 @@ def test_recovery_selection_synthetic_positive_and_each_independent_veto():
     assert {name:r['reason'] for name,r in result.items()}==dict(
         gap='install',stale='state_stale_or_unmatched',clash='path_or_hold_deadline',
         budget='extra_budget',late='commit_late',changed='version_changed',no_evidence='no_matching_effect',
-        expired='observed_hold_deadline',new_cost='extra_budget')
+        expired='observed_hold_deadline',new_cost='extra_budget',
+        stale_at_commit='state_expired_at_submit',fresh_at_commit='install')
+    assert result['stale_at_commit']['state_valid']==[True,True,True]
+    assert result['stale_at_commit']['state_valid_at_submit']==[True,False,True]
 
 
 def test_dpu_ledger_does_not_double_count_a_released_job():

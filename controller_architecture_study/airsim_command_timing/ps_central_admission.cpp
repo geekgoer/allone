@@ -497,6 +497,24 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
         const auto name=job.at("vehicle").get<std::string>();
         return int(std::find(vehicles.begin(),vehicles.end(),name)-vehicles.begin());
     };
+    const auto window=config.value("period_window",Json(nullptr));
+    Ns observe=config.value("observation_ms",0)*ms;
+    if (!window.is_null()) {
+        const auto anchor=window.at("anchor_ms").get<Ns>();
+        const auto successor=window.at("successor_ms").get<Ns>();
+        const auto observation_ms=window.at("observation_ms").get<Ns>();
+        const auto target=window.at("target");
+        const auto has_job=[&](Ns release) {
+            return std::any_of(calendar.begin(),calendar.end(),[&](const Json& job) {
+                return job.at("vehicle")==target && job.at("release_ms")==release && job.at("model")==5;
+            });
+        };
+        require(target.is_string() && anchor>=0 && anchor<observation_ms && observation_ms<anchor+135 &&
+                successor==anchor+720 && successor<horizon/ms && has_job(anchor) && has_job(successor),
+                "invalid frozen period window");
+        observe=observation_ms*ms;
+    }
+    require(!observe || (0<observe && observe<horizon && !order_probe),"unsupported period observation");
     for (const auto& job:calendar) {
         const auto release=job.at("release_ms").get<Ns>()*ms;
         const int priority=job.at("priority");
@@ -510,7 +528,7 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
                          std::uint64_t(clock.server_cutoff(origin)),0.).as<bool>(),"route initialization failed");
 
     rpc.set_timeout(12);
-    std::array<std::uint64_t,3> version{}, pending{};
+    std::array<std::uint64_t,3> version{}, pending{}, last_sent{};
     std::array<Ns,3> adopted{};
     Json rows=Json::array();
     int spent=0;
@@ -546,8 +564,6 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
     std::array<Ns,3> prepared_ns{};
     Json probe=nullptr;
     Json observation=nullptr;
-    const Ns observe=config.value("observation_ms",0)*ms;
-    require(!observe || (observe==7170*ms && !order_probe),"unsupported period observation");
     for (std::size_t index=0;index<calendar.size();++index) {
         const Ns release=origin+calendar[index].at("release_ms").get<Ns>()*ms;
         if (observe && observation.is_null() && release>origin+observe) {
@@ -563,10 +579,11 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
                 reconcile(i,seen);
                 packets.push_back({{"vehicle",vehicles[i]},{"valid",seen.id!=0},
                     {"version",seen.id},{"sample_server_ns",seen.stamp},{"adopted_server_ns",seen.adopted},
+                    {"last_sent_version",last_sent[i]},
                     {"known_ns",rel(now())},{"position",seen.position},{"velocity",seen.velocity},
                     {"quaternion",seen.quaternion}});
             }
-            observation={{"started_ns",rel(started)},{"finished_ns",rel(now())},{"packets",packets}};
+            observation={{"started_ns",rel(started)},{"finished_ns",rel(now())},{"packets",packets},{"window",window}};
         }
         until(release);
         if (order_probe && probe.is_null() && release-origin==probe_release) {
@@ -644,6 +661,7 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
         std::copy_n(output.output.begin(),physical.size(),physical.begin());
         const auto u=f::native_rpc_command(f::prepare_live_command(physical,calibration));
         row["command_send_ns"]=rel(now());
+        last_sent[plane]=tag;
         bool accepted=false, unknown=false;
         try {
             accepted=rpc.call("falconFeatureCommand",name,tag,version[plane],

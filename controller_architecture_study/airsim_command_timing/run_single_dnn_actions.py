@@ -62,18 +62,23 @@ def scene(layout, phase, direction, displaced):
     return pos,vel,gate,angle
 
 
-def collect(stop, host, port, vehicle=VEHICLE):
+def collect(stop, host, port, vehicle=VEHICLE, with_attitude=False):
     rows=[]
     with LocalRpc(port,host) as rpc:
         while not stop.is_set():
             stamp=perf_counter_ns()
             state=rpc.call('getMultirotorState',vehicle)
+            end=perf_counter_ns()
             kin=state['kinematics_estimated']
             xyz=lambda key:[kin[key][axis+'_val'] for axis in 'xyz']
             contact=state['collision']
-            rows.append(dict(host_ns=stamp, sim_ns=state['timestamp'],
+            row=dict(host_ns=stamp, sim_ns=state['timestamp'],
                 position=xyz('position'),velocity=xyz('linear_velocity'),
-                collision=contact['object_name'] if contact['has_collided'] else None))
+                collision=contact['object_name'] if contact['has_collided'] else None)
+            if with_attitude:
+                row.update(host_ns=(stamp+end)//2,host_begin_ns=stamp,host_end_ns=end,
+                           quaternion=[kin['orientation'][axis+'_val'] for axis in 'wxyz'])
+            rows.append(row)
             stop.wait(.016)
     return rows
 

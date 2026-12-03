@@ -118,7 +118,7 @@ def summarize(folder):
                 error=read(folder/'failure.json').get('error') if (folder/'failure.json').exists() else None)
 
 
-def fly(args, client, folder, case, calendar, budget, order_probe=0, observation_ms=0):
+def fly(args, client, folder, case, calendar, budget, order_probe=0, observation_ms=0, period_window=None):
     import airsim
 
     folder.mkdir()
@@ -128,6 +128,8 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
         cfg['order_probe']=order_probe
     if observation_ms:
         cfg['observation_ms']=observation_ms
+    if period_window:
+        cfg['period_window']=period_window
     write_json(folder/'config.json',dict(case=case,binary=args.binary,**cfg))
     with (folder/'board.log').open('w',encoding='utf-8') as err, subprocess.Popen(
             remote(args,args.remote_dir+'/fixed.json'),stdin=subprocess.PIPE,stdout=subprocess.PIPE,
@@ -163,7 +165,7 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
                     client.simSetKinematics(initial,True,vehicle_name=name)
                 stop=Event()
                 with ThreadPoolExecutor(max_workers=3) as pool:
-                    futures=[pool.submit(collect,stop,args.sim_host,args.port,v) for v in VEHICLES]
+                    futures=[pool.submit(collect,stop,args.sim_host,args.port,v,bool(period_window)) for v in VEHICLES]
                     try:
                         client.simPause(False)
                         stdout,_=board.communicate(input='GO ROUTE '+json.dumps(cfg)+'\n',timeout=38)
