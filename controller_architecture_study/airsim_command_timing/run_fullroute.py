@@ -118,7 +118,7 @@ def summarize(folder):
                 error=read(folder/'failure.json').get('error') if (folder/'failure.json').exists() else None)
 
 
-def fly(args, client, folder, case, calendar, budget, order_probe=0):
+def fly(args, client, folder, case, calendar, budget, order_probe=0, observation_ms=0):
     import airsim
 
     folder.mkdir()
@@ -126,6 +126,8 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0):
              duration_ms=case['duration_ms'],deadline_ms=DEADLINE_MS)
     if order_probe:
         cfg['order_probe']=order_probe
+    if observation_ms:
+        cfg['observation_ms']=observation_ms
     write_json(folder/'config.json',dict(case=case,binary=args.binary,**cfg))
     with (folder/'board.log').open('w',encoding='utf-8') as err, subprocess.Popen(
             remote(args,args.remote_dir+'/fixed.json'),stdin=subprocess.PIPE,stdout=subprocess.PIPE,

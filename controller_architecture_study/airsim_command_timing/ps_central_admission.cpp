@@ -545,8 +545,29 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
     std::array<Sample,3> prepared{};
     std::array<Ns,3> prepared_ns{};
     Json probe=nullptr;
+    Json observation=nullptr;
+    const Ns observe=config.value("observation_ms",0)*ms;
+    require(!observe || (observe==7170*ms && !order_probe),"unsupported period observation");
     for (std::size_t index=0;index<calendar.size();++index) {
         const Ns release=origin+calendar[index].at("release_ms").get<Ns>()*ms;
+        if (observe && observation.is_null() && release>origin+observe) {
+            until(origin+observe);
+            const Ns started=now();
+            Json packets=Json::array();
+            for (int i:{0,1,2}) {
+                Sample seen{};
+                if (now()+12*ms>=release || !read_sample(rpc,vehicles[i],version[i],seen,pending[i])) {
+                    packets.push_back({{"vehicle",vehicles[i]},{"valid",false}});
+                    continue;
+                }
+                reconcile(i,seen);
+                packets.push_back({{"vehicle",vehicles[i]},{"valid",seen.id!=0},
+                    {"version",seen.id},{"sample_server_ns",seen.stamp},{"adopted_server_ns",seen.adopted},
+                    {"known_ns",rel(now())},{"position",seen.position},{"velocity",seen.velocity},
+                    {"quaternion",seen.quaternion}});
+            }
+            observation={{"started_ns",rel(started)},{"finished_ns",rel(now())},{"packets",packets}};
+        }
         until(release);
         if (order_probe && probe.is_null() && release-origin==probe_release) {
             require(index+1<calendar.size() && calendar[index+1].at("release_ms")==calendar[index].at("release_ms") &&
@@ -662,7 +683,8 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
     }
     return {{"clock_consistent",consistent},{"clock_offset_ns",{clock.low,clock.high}},
             {"final_clock_offset_ns",final_clock},{"server_origin_ns",clock.server_cutoff(origin)},
-            {"requests",rows},{"dpu",dpu.identity()},{"dpu_us",spent},{"order_probe",probe}};
+            {"requests",rows},{"dpu",dpu.identity()},{"dpu_us",spent},{"order_probe",probe},
+            {"period_observation",observation}};
 }
 } // namespace
 

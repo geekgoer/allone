@@ -5,17 +5,14 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
-import numpy as np
-
-from .fullroute_action_evidence import VEHICLES
+from . import exit_period
+from .exit_period import VEHICLES
 from .fullroute_plan import reference, write_json
 from .run_fullroute import read
 
 
 MS = 1_000_000
 CHECK_RESERVE_NS = 3*MS
-FRESHNESS_NS = 36*MS
-WATCHDOG_NS = 250*MS
 MODEL_US = {5:140,11:1350}
 
 
@@ -44,7 +41,10 @@ def controller_view(rows):
         if 'dpu_start_ns' in row:
             events.append((row['dpu_start_ns'],2,name,dict(tag=row['tag'])))
         if 'dpu_done_ns' in row:
-            events.append((row['dpu_done_ns'],3,name,dict(tag=row['tag'], dpu_us=row.get('dpu_run_us',0))))
+            events.append((row['dpu_done_ns'],3,name,dict(tag=row['tag'], dpu_us=row.get('dpu_run_us',0),
+                release_ms=row.get('release_ms'))))
+        if 'command_send_ns' in row:
+            events.append((row['command_send_ns'],4,name,dict(tag=row['tag'])))
     return sorted(events,key=lambda item:item[:2])
 
 
@@ -95,97 +95,89 @@ def replay(path, case, evidence, cfg):
     raw=read(path)
     assert raw['clock_consistent'], path
     rows=raw['requests']
-    # The nominal calendar was frozen before flight. Retain its schedule
-    # fields only; the actual receipt, start, and finish are learned as events.
-    jobs=[(r['release_ms']*MS,r['vehicle'],r['period_ms'],r['segment'],r['model']) for r in cfg['jobs']]
+    jobs=cfg['jobs']
     events=controller_view(rows)
     clock_width=raw['clock_offset_ns'][1]-raw['clock_offset_ns'][0]
     server_origin=raw['server_origin_ns']
-    seen={}
-    receipts={}
-    finished=set()
-    used=0
+    target_ready={name:[t for t,kind,v,_ in events if kind==1 and v==name] for name in VEHICLES}
+    mode_costs={'nominal':{5:cfg['cost_us']},'empirical':{5:MODEL_US[5]}}
     checks=[]
-    entered=set()
-    default_window=('formal_validated','exit_nominal','period')
-    short=next(e for e in evidence if (e['source'],e['state'],e['action'])==default_window)
-    assert short['short_screen_pass']
-    for timestamp,kind,vehicle,packet in events:
-        if kind==0:
-            receipts[vehicle]=packet
-            continue
-        if kind==3:
-            used+=packet['dpu_us']
-            continue
-        if kind==2:
-            finished.add(packet['tag'])
-            continue
-        seen[vehicle]=(timestamp,packet)
-        idx=VEHICLES.index(vehicle)
-        here=[i for i,(a,b) in enumerate(case['bends'][idx]) if a*1e9<=timestamp<(b+.65)*1e9]
-        if not here or (vehicle,here[0]) in entered:
-            continue
-        entered.add((vehicle,here[0]))
-        future=[j for j in jobs if j[0]>timestamp]
-        first=next((j for j in future if j[1]==vehicle),None)
-        if not first:
-            continue
-        peer=next((j[1] for j in future if j[1]!=vehicle),None)
-        participants=(vehicle,peer)
-        unsupported=[]
-        unbiased=[]
-        for name in participants:
-            if name not in seen or name not in receipts:
-                unsupported.append(dict(vehicle=name, reason='matching_version_not_seen'))
+    opportunities=[]
+    for plane,name in enumerate(VEHICLES):
+        own=[r for r in jobs if r['vehicle']==name]
+        for bend,(begin,end) in enumerate(case['bends'][plane]):
+            first=next((t for t in target_ready[name] if begin*1e9<=t<end*1e9),None)
+            if first is not None:
+                upcoming=next((r for r in own if r['release_ms']*MS>first),None)
+                if upcoming:
+                    opportunities.append((first,name,bend,'entry',upcoming['release_ms']))
+            anchor=next((r['release_ms'] for r in own if r['release_ms']>=end*1000
+                         and r['period_ms']==180),None)
+            if anchor is not None:
+                opportunities.append(((anchor+30)*MS,name,bend,'recovery',anchor))
+
+    def state_at(now):
+        known,adoptions,inflight={}, {}, {}
+        completed=set()
+        used=0
+        for t,kind,name,p in events:
+            if t>now:
+                break
+            if kind==0:
+                adoptions[name]=p
+            elif kind==1:
+                known[name]=(t,p)
+            elif kind==3:
+                completed.add((name,p['release_ms']))
+                used+=p['dpu_us']
+            elif kind==4:
+                inflight[name]=p['tag']
+        snapshots={}
+        versions={}
+        for name in VEHICLES:
+            ack=adoptions.get(name)
+            versions[name]=max(ack['tag'] if ack else 0,inflight.get(name,0))
+            if ack is None or name not in known:
+                snapshots[name]=None
                 continue
-            when,sample=seen[name]
-            receipt=receipts[name]
-            sample_upper=sample['sample_server_ns']-server_origin
-            if (when<receipt['adoption_ns'] or sample['sample_adopted_id']!=receipt['tag'] or
-                    sample_upper>timestamp or timestamp-sample_upper+clock_width>FRESHNESS_NS or
-                    timestamp-receipt['adoption_ns']>WATCHDOG_NS):
-                unsupported.append(dict(vehicle=name,reason='stale_or_unmatched',
-                    state_known_ns=when,receipt_version=receipt['tag'],sample_version=sample['sample_adopted_id']))
-                continue
-            ref=reference(case['layouts'][VEHICLES.index(name)],timestamp*1e-9)
-            unbiased.append((abs(sample['position'][1]-ref[1]),name))
-        # Enumerate at most two changes per aircraft and one adjacent order.
-        # Current full-route gate geometry and the peer effect lack measured
-        # transfers. Keep those components missing in the candidate itself.
-        candidates=[]
-        for name in participants:
-            upcoming=next((j for j in future if j[1]==name),None)
-            if upcoming is None:
-                continue
-            begin,_,period,segment,model=upcoming
-            candidates.extend((
-                Candidate('period',name,MODEL_US[5],begin,begin+540*MS),
-                Candidate('model',name,MODEL_US[11]-MODEL_US[5],begin,begin+16*MS),
-            ))
-            unsupported.append(dict(vehicle=name,period_ms=period,segment=segment,model=model,
-                reason='no_matching_calibration_for_default_or_peer'))
-        # The historic executor serializes state preparation and DPU work;
-        # verify that two independently prepared jobs existed before ranking.
-        # seen carries one state per vehicle, and finished includes jobs whose
-        # device interval was already over before this decision.
-        ready=[name for name,(when,s) in seen.items() if when<=timestamp and s['tag'] not in finished]
-        if len(ready)>=2:
-            unsupported.append(dict(vehicle=vehicle,reason='order_effect_unmeasured', ready=ready))
-        else:
-            unsupported.append(dict(vehicle=vehicle,reason='two_ready_jobs_not_observed',ready=ready))
-        reserved=sum(MODEL_US[j[4]] for j in future)
-        protected=[(t,t+16*MS) for t,v,*_ in future if v not in participants]
-        args=dict(now=timestamp,used=used,reserved=reserved,budget=cfg['budget_us'],
-                  noise_cm=1.3,peer_tolerance_cm=1.3,device_noise_us=100,protected=protected)
-        bounded=choose(candidates,**args)
-        exhaustive=choose(candidates,limit=len(candidates)+1,**args)
-        nominal_reserved=sum(cfg['cost_us'] for j in future)
-        prior_rule=choose(candidates,**dict(args,reserved=nominal_reserved))
-        checks.append(dict(t_ns=timestamp,entry=here[0],trigger=vehicle,participants=participants,
-            used_us=used,remaining_default_estimate_us=reserved,
-            calibrated_cost_fits=used+reserved<=cfg['budget_us'],scenario_unknown=unsupported,
-            default='default',max_error_target=max(unbiased,default=(None,None))[1],
-            decision=bounded,enumerated=exhaustive, using_original_reserve=prior_rule))
+            receipt,sample=known[name]
+            upper=sample['sample_server_ns']-server_origin
+            ref_time=upper/1e9
+            y=float(sample['position'][1]-reference(case['layouts'][VEHICLES.index(name)],ref_time)[1])
+            vy=float(sample['velocity'][1]-reference(case['layouts'][VEHICLES.index(name)],ref_time,1)[1])
+            snapshots[name]=dict(known_ms=receipt/MS,sample_ms=(upper-clock_width)/MS,
+                sample_upper_ms=upper/MS,version=sample['sample_adopted_id'],known_version=versions[name],
+                adopt_ms=ack['adoption_ns']/MS,adopt_lower_ms=(ack['adoption_ns']-clock_width)/MS,
+                y_m=y,vy_mps=vy,diverging=y*vy>0)
+        return snapshots,versions,completed,used
+
+    for t,name,bend,phase,anchor in sorted(opportunities):
+        peer_names=[v for v in VEHICLES if v!=name]
+        _,calendar=exit_period.comparison(jobs,name,anchor)
+        def assess(timestamp):
+            state,_,completed,used=state_at(timestamp)
+            submit=timestamp+CHECK_RESERVE_NS
+            _,versions,done_submit,used_submit=state_at(submit)
+            return {mode:exit_period.select(now=timestamp/MS,anchor=anchor,target=name,
+                target_obs=state[name],peers=[state[v] for v in peer_names],evidence=evidence,calendar=calendar,
+                ledger=exit_period.cost_account(jobs,timestamp/MS,completed,used,cost),budget=cfg['budget_us'],
+                ledger_after=exit_period.cost_account(jobs,submit/MS,done_submit,used_submit,cost),
+                version_after=[versions[v] for v in (name,*peer_names)],submit=submit/MS,
+                extra_us=cost[5],phase=phase) for mode,cost in mode_costs.items()}
+
+        first=assess(t)
+        retry=None
+        # Retry once on the next packet for any participant, strictly before the changed release.
+        if phase=='recovery' and calendar['reason']=='calendar_fits' and not all(first['nominal']['state_valid']):
+            stop=(anchor+135)*MS-CHECK_RESERVE_NS
+            for arrived,kind,_,_ in events:
+                if arrived>=stop:
+                    break
+                if arrived>t and kind==1 and all(assess(arrived)['nominal']['state_valid']):
+                    retry=assess(arrived)
+                    break
+        checks.append(dict(t_ns=t,bend=bend,vehicle=name,phase=phase,anchor_ms=anchor,
+                           peers=peer_names,attempts=[first] if retry is None else [first,retry]))
     return dict(raw=str(path),checks=checks,events=len(events),late_receipts=sum(
         'receipt_ns' in r and r['receipt_ns']>r['cutoff_ns'] for r in rows))
 
@@ -206,12 +198,23 @@ def main():
             if read(path).get('clock_consistent'):
                 runs.append(replay(path,cfg['case'],evidence,cfg))
     checks=[c for r in runs for c in r['checks']]
+    phases={}
+    for phase in ('entry','recovery'):
+        group=[c for c in checks if c['phase']==phase]
+        phases[phase]={}
+        for mode in ('nominal','empirical'):
+            final=[c['attempts'][-1][mode] for c in group]
+            phases[phase][mode]=dict(opportunities=len(final),
+                matched=sum(r['evidence_matches'] for r in final),
+                reserved=sum(r['calendar']['reason']=='calendar_fits' for r in final),
+                valid_state=sum(all(r['state_valid']) for r in final),
+                default_over_budget=sum(r['default_over_budget'] for r in final),
+                retries=sum(len(c['attempts'])>1 for c in group),
+                selected=sum(r['selected'] for r in final),
+                reasons=Counter(r['reason'] for r in final),
+                calendar_reasons=Counter(r['calendar']['reason'] for r in final))
     report=dict(runs=runs,opportunities=len(checks),late_receipts=sum(r['late_receipts'] for r in runs),
-        uncovered=Counter(r['reason'] for c in checks for r in c['scenario_unknown']),
-        choices=Counter(c['decision']['action'] for c in checks),
-        choices_original_reserve=Counter(c['using_original_reserve']['action'] for c in checks),
-        max_error_has_target=sum(c['max_error_target'] is not None for c in checks),
-        bound_loss=sum(c['decision']['action']!=c['enumerated']['action'] for c in checks))
+                by_phase=phases)
     args.output.parent.mkdir(parents=True,exist_ok=True)
     write_json(args.output,report)
     print({k:v for k,v in report.items() if k!='runs'})

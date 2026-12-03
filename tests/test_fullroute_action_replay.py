@@ -1,6 +1,7 @@
 from controller_architecture_study.airsim_command_timing.replay_fullroute_actions import (
     Candidate, choose, controller_view,
 )
+from controller_architecture_study.airsim_command_timing import exit_period
 
 
 def test_receipt_seen_when_delivered_to_ps_and_not_when_applied():
@@ -38,3 +39,50 @@ def test_default_retained_when_value_unknown_and_savings_needs_quality():
               peer_tolerance_cm=1,device_noise_us=5)
     assert choose([missing],**args)['action']=='default'
     assert choose([missing,first],**args)['action']=='save'
+
+
+def synthetic_recovery():
+    anchor=7140
+    def job(name,t,i):
+        return dict(vehicle=name,release_ms=t,period_ms=180,priority=i,model=5,segment=2)
+    jobs=[job('Drone1',t,0) for t in (7140,7320,7500,7680)]
+    jobs.extend(job('Drone2',t,1) for t in (7245,7425,7605))
+    jobs.extend(job('Drone3',t,2) for t in (7290,7470,7650))
+    jobs.sort(key=lambda row: row['release_ms'])
+    _,calendar=exit_period.comparison(jobs,'Drone1',anchor)
+    packet=dict(known_ms=7169,sample_ms=7168,version=1,known_version=1,adopt_ms=7152,y_m=.12)
+    evidence=[dict(source='synthetic',context=[180,135,5,540,'recovery','Drone1',anchor],
+                   admitted=True,state=dict(y_m=[.1,.2]),gain_cm=[3,0,0],uncertainty_cm=[.2,.1,.1],
+                   baseline_cm=[4,7,8],noise_cm=1.30)]
+    completed={('Drone1',anchor)}
+    ledger=exit_period.cost_account(jobs,7170,completed,110,{5:100})
+    args=dict(now=7170,anchor=anchor,target='Drone1',target_obs=packet,peers=[packet,packet],
+              evidence=evidence,calendar=calendar,ledger=ledger,budget=1200,version_after=[1,1,1])
+    blocked_jobs=[job('Drone1',t,0) for t in (7140,7320,7500,7680)]
+    blocked_jobs.extend(job('Drone3',t,2) for t in (7271,7285,7299,7313))
+    blocked_jobs.sort(key=lambda row: row['release_ms'])
+    _,blocked=exit_period.comparison(blocked_jobs,'Drone1',anchor)
+    variations=dict(gap={},stale=dict(peers=[dict(packet,sample_ms=7120),packet]),
+                    clash=dict(calendar=blocked),budget=dict(budget=1050),late=dict(submit=7275),
+                    changed=dict(version_after=[1,1,2]),no_evidence=dict(evidence=[]),
+                    expired=dict(target_obs=dict(packet,adopt_lower_ms=7010)),
+                    new_cost=dict(ledger_after=dict(ledger,completed_us=250)))
+    return {k:exit_period.select(**(args|v)) for k,v in variations.items()}
+
+
+def test_recovery_selection_synthetic_positive_and_each_independent_veto():
+    result=synthetic_recovery()
+    assert result['gap']['calendar']['peer_before']==result['gap']['calendar']['peer_after']
+    assert result['gap']['ledger']==dict(completed_us=110,committed_us=0,remaining_us=900)
+    assert result['clash']['calendar']['job']==('Drone1',7275)
+    assert {x['job'][0] for x in result['clash']['calendar']['conflicts']}=={'Drone3'}
+    assert {name:r['reason'] for name,r in result.items()}==dict(
+        gap='install',stale='state_stale_or_unmatched',clash='path_or_hold_deadline',
+        budget='extra_budget',late='commit_late',changed='version_changed',no_evidence='no_matching_effect',
+        expired='observed_hold_deadline',new_cost='extra_budget')
+
+
+def test_dpu_ledger_does_not_double_count_a_released_job():
+    jobs=[dict(vehicle='Drone1',release_ms=t,model=5) for t in (0,40,80)]
+    assert exit_period.cost_account(jobs,50,{('Drone1',0)},140,{5:100})==dict(
+        completed_us=140,committed_us=100,remaining_us=100)
