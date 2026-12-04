@@ -115,6 +115,8 @@ def trial(args, client, phase, displaced, arm, name, prepared=None):
         angle=prepared['gate_yaw']
         cfg=dict(layout=layout,reference_start_s=0.,period_ms=period,model=model,
                  anchor_ms=prepared['anchor_ms'])
+        if 'insert_ms' in prepared:
+            cfg['insert_ms']=prepared['insert_ms']
     else:
         layout=route(args.direction)
         pos,vel,gate,angle=scene(layout,phase,args.direction,displaced)

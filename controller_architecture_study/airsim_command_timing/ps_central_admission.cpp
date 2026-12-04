@@ -280,6 +280,26 @@ Json select_burst(rpc::client& rpc, const Json& cfg, const LinkClock& clock, Ns 
             {"started_ns",start-origin},{"finished_ns",now()-origin}};
 }
 
+std::vector<Ns> study_releases(const Json& config) {
+    const Ns anchor=config.value("anchor_ms",0)*ms;
+    const auto period_ms=config.at("period_ms").get<int>();
+    const auto model=config.at("model").get<int>();
+    require(!anchor || (anchor>0 && anchor%period==0 && model==5 && period_ms!=216),
+            "invalid anchored single-aircraft study");
+    require((period_ms==135 || period_ms==180 || period_ms==216) && (model==5 || model==11),
+            "invalid single-aircraft study arm");
+    const auto insert=config.value("insert_ms",0);
+    require(!config.count("insert_ms") || (anchor==3960*ms && period_ms==180 && model==5 &&
+                                           (insert==0 || insert==3690)), "invalid single insert");
+    std::vector<Ns> releases;
+    for (Ns t=0;t<=anchor+1440*ms;t+=(anchor<=t && (t<anchor+540*ms || period_ms==216)
+                                     ? period_ms*ms : period))
+        releases.push_back(t/ms);
+    if (insert)
+        releases.insert(std::lower_bound(releases.begin(),releases.end(),insert),insert);
+    return releases;
+}
+
 Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
     const auto clock=calibrate(rpc);
     const bool study=spec.count("single_study")!=0;
@@ -292,13 +312,10 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
     const bool timing=spec.count("timing_intervention")!=0;
     require(!study || (!adaptive && !joint && !timing),"single study cannot change the fleet plan");
     const auto study_config=study ? spec.at("single_study") : Json(nullptr);
-    const int period_ms=study ? study_config.at("period_ms").get<int>() : 180;
     const int study_model=study ? study_config.at("model").get<int>() : 5;
     const Ns anchor=study ? study_config.value("anchor_ms",0)*ms : 0;
-    require(!anchor || (anchor>0 && anchor%period==0 && study_model==5 && period_ms!=216),
-            "invalid anchored single-aircraft study");
-    require(!study || ((period_ms==135 || period_ms==180 || period_ms==216) && (study_model==5 || study_model==11)),
-            "invalid single-aircraft study arm");
+    const auto releases=study ? study_releases(study_config) : std::vector<Ns>{};
+    const bool single_insert=study && study_config.count("insert_ms");
     const auto intervention=timing ? spec.at("timing_intervention") : Json(nullptr);
     const int intervention_round=timing ? intervention.at("round").get<int>() : -1;
     const int delay_ms=timing ? intervention.at("delay_ms").get<int>() : 0;
@@ -328,11 +345,8 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
         require(!adaptive && !timing && !joint && !study,"use plain fixed spec with fleet burst");
         schedule=burst_table(origin,-1);
     } else if (study) {
-        // Both arms return to the same calendar at 540 ms. The fast arm
-        // contributes four consecutive 135 ms intervals inside that window.
-        for (Ns t=0;t<=anchor+1440*ms;t+=(anchor<=t && (t<anchor+540*ms || period_ms==216)
-                                         ? period_ms*ms : period)) {
-            const Ns release=origin+t;
+        for (const auto t:releases) {
+            const Ns release=origin+t*ms;
             schedule.push_back({0,release,release,release+45*ms,study_model});
         }
     } else for (int round=0;round<rounds;++round) for (int i=0;i<3;++i) {
@@ -383,6 +397,7 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
                 {"old_release_ns",relative(change.release)},{"sample_ns",paired.stamp}});
         }
         until(cell.release);
+        const Ns actual_release=single_insert ? now() : 0;
         const Ns input_limit=std::min(cell.end-10*ms,cell.release+22*ms);
         const auto id=std::uint64_t(index+1);
         const auto& original=burst ? cell : baseline[study ? index : index/names.size()*names.size()+std::size_t(cell.vehicle)];
@@ -391,6 +406,7 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
                   {"reserved_end_ns",relative(cell.end)},{"release_ns",relative(cell.release)},
                   {"original_release_ns",relative(original.release)},{"model",cell.model},
                   {"tag",id},{"previous_tag",version}};
+        if (single_insert) row["actual_release_ns"]=relative(actual_release);
         if (burst) row.erase("original_release_ns"); // Extra call has no baseline counterpart.
         Sample sample{};
         while (now()<input_limit) {
@@ -486,10 +502,12 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
     if (study || burst) until(origin+anchor+1440*ms);
     const auto final_clock=calibrate(rpc);
     const bool clocks_consistent=std::max(clock.low,final_clock.low)<=std::min(clock.high,final_clock.high);
-    return {{"adaptive",adaptive},{"joint",joint},{"timing",timing},{"clock_consistent",clocks_consistent},
+    Json result={{"adaptive",adaptive},{"joint",joint},{"timing",timing},{"clock_consistent",clocks_consistent},
         {"clock_offset_ns",{clock.low,clock.high}},{"final_clock_offset_ns",{final_clock.low,final_clock.high}},
         {"requests",requests},{"decisions",decisions},{"dpu",dpu.identity()},
         {"server_origin_ns",clock.server_cutoff(origin)}};
+    if (single_insert) result["planned_releases_ms"]=releases;
+    return result;
 }
 // Frozen A/B calendars share this release-ordered executor. Adoption receipts
 // may arrive when collecting the next input for the same aircraft.
@@ -724,6 +742,13 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
 
 int main(int argc,char** argv) {
     try {
+        if (argc==2 && std::string(argv[1])=="--single-insert-calendars") {
+            Json cfg={{"anchor_ms",3960},{"period_ms",180},{"model",5},{"insert_ms",0}};
+            const auto baseline=study_releases(cfg);
+            cfg["insert_ms"]=3690;
+            std::cout << Json{{"baseline",baseline},{"insert",study_releases(cfg)},{"model",5}}.dump() << '\n';
+            return 0;
+        }
         require(argc==4,"ps_central_admission HOST PORT SPEC");
         std::ifstream input(argv[3]);
         Json spec; input >> spec;

@@ -87,10 +87,10 @@ def crossing(track,gate,origin):
     return None
 
 
-def event(row,gate,width):
+def event(row,gate,width,relative_to_ms=ANCHOR):
     result={k:row.get(k) for k in ('tag','previous_tag','status','command_wire','receiver_accepted')}
     for field in ('release_ns','dpu_done_ns','command_send_ns','adoption_upper_ns'):
-        result[field.replace('_ns','_ms')]=(row[field]/MS-ANCHOR) if field in row else None
+        result[field.replace('_ns','_ms')]=(row[field]/MS-relative_to_ms) if field in row else None
     stamp=row.get('adoption_upper_ns')
     result['sample_to_adoption_ms']=((row['adopt_server_ns']-row['sample_server_ns'])/MS
                                      if 'adopt_server_ns' in row else None)
@@ -100,11 +100,11 @@ def event(row,gate,width):
     return result
 
 
-def early_command(rows,gate,width):
-    early=next((r for r in rows if r['release_ns']==(ANCHOR+135)*MS),None)
+def early_command(rows,gate,width,release_ms=ANCHOR+135,relative_to_ms=ANCHOR):
+    early=next((r for r in rows if r['release_ns']==release_ms*MS),None)
     if early is None:
         return dict(status='unpublished')
-    result=event(early,gate,width)
+    result=event(early,gate,width,relative_to_ms)
     if 'adopt_server_ns' not in early:
         return result
     old=max((r for r in rows if 0<r.get('adopt_server_ns',0)<early['adopt_server_ns']),
@@ -112,7 +112,7 @@ def early_command(rows,gate,width):
     if old is None or old['tag']!=early.get('sample_adopted_id') or old['tag']!=early['previous_tag']:
         return dict(result,comparison='old_command_unconfirmed')
     delta=[x-y for x,y in zip(early['command_wire'],old['command_wire'])]
-    return dict(result,old=event(old,gate,width),delta=delta,absolute_delta=list(map(abs,delta)),
+    return dict(result,old=event(old,gate,width,relative_to_ms),delta=delta,absolute_delta=list(map(abs,delta)),
                 units=['rad/s','rad/s','rad/s','fraction'])
 
 
