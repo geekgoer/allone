@@ -294,6 +294,9 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
     const auto study_config=study ? spec.at("single_study") : Json(nullptr);
     const int period_ms=study ? study_config.at("period_ms").get<int>() : 180;
     const int study_model=study ? study_config.at("model").get<int>() : 5;
+    const Ns anchor=study ? study_config.value("anchor_ms",0)*ms : 0;
+    require(!anchor || (anchor>0 && anchor%period==0 && study_model==5 && period_ms!=216),
+            "invalid anchored single-aircraft study");
     require(!study || ((period_ms==135 || period_ms==180 || period_ms==216) && (study_model==5 || study_model==11)),
             "invalid single-aircraft study arm");
     const auto intervention=timing ? spec.at("timing_intervention") : Json(nullptr);
@@ -327,7 +330,8 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
     } else if (study) {
         // Both arms return to the same calendar at 540 ms. The fast arm
         // contributes four consecutive 135 ms intervals inside that window.
-        for (Ns t=0;t<=1440*ms;t+=(t<540*ms || period_ms==216 ? period_ms*ms : period)) {
+        for (Ns t=0;t<=anchor+1440*ms;t+=(anchor<=t && (t<anchor+540*ms || period_ms==216)
+                                         ? period_ms*ms : period)) {
             const Ns release=origin+t;
             schedule.push_back({0,release,release,release+45*ms,study_model});
         }
@@ -406,6 +410,7 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
             version ? clock.earliest(last_adoption[cell.vehicle])+max_hold : cell.end});
         row["ready_ns"]=relative(ready);
         row["sample_server_ns"]=sample.stamp;
+        if (anchor) row["sample_adopted_id"]=sample.id;
         row["position"]=sample.position;
         row["velocity"]=sample.velocity;
         if (study || burst) row["quaternion"]=sample.quaternion;
@@ -436,6 +441,8 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
         const auto u=f::native_rpc_command(f::prepare_live_command(physical,calibration));
         row["physical_output"]=physical;
         row["command_wire"]={u.roll_rate,u.pitch_rate,u.yaw_rate,u.throttle};
+        if (anchor) row["command_wire"]={static_cast<float>(u.roll_rate),static_cast<float>(u.pitch_rate),
+                                         static_cast<float>(u.yaw_rate),static_cast<float>(u.throttle)};
         if (delayed_slot) until(dpu_done+delay_ms*ms);
         // Identical command-send target for both model sizes. Start looking
         // for a fresh input at the same release in both arms.
@@ -455,9 +462,17 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
             if (read_sample(rpc,name,id,receipt)) break;
             until(now()+ms);
         }
+        if (anchor && receipt.adopted && receipt.adopted>=sample.stamp) {
+            row["adopt_server_ns"]=receipt.adopted;
+            row["adoption_upper_ns"]=relative(clock.latest(receipt.adopted));
+            row["receipt_ns"]=relative(now());
+        }
         if (!receipt.adopted || receipt.adopted<sample.stamp || clock.latest(receipt.adopted)>cutoff ||
             now()>cell.end) {
-            row["status"]="missing_or_late_adoption"; requests.push_back(row); break;
+            if (!anchor) row["status"]="missing_or_late_adoption";
+            else if (!accepted) row["status"]="receiver_rejected";
+            else row["status"]=row.count("adopt_server_ns") ? "adopted_late" : "adoption_unconfirmed";
+            requests.push_back(row); break;
         }
         last_adoption[cell.vehicle]=receipt.adopted;
         version=id;
@@ -468,12 +483,13 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
         row["status"]="adopted";
         requests.push_back(row);
     }
-    if (study || burst) until(origin+1440*ms);
+    if (study || burst) until(origin+anchor+1440*ms);
     const auto final_clock=calibrate(rpc);
     const bool clocks_consistent=std::max(clock.low,final_clock.low)<=std::min(clock.high,final_clock.high);
     return {{"adaptive",adaptive},{"joint",joint},{"timing",timing},{"clock_consistent",clocks_consistent},
         {"clock_offset_ns",{clock.low,clock.high}},{"final_clock_offset_ns",{final_clock.low,final_clock.high}},
-        {"requests",requests},{"decisions",decisions},{"dpu",dpu.identity()}};
+        {"requests",requests},{"decisions",decisions},{"dpu",dpu.identity()},
+        {"server_origin_ns",clock.server_cutoff(origin)}};
 }
 // Frozen A/B calendars share this release-ordered executor. Adoption receipts
 // may arrive when collecting the next input for the same aircraft.

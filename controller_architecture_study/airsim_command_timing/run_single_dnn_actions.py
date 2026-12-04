@@ -104,13 +104,21 @@ def geometry(track, gate, angle, width, layout, objects):
         max_trace_gap_ms=max(((b['host_ns']-a['host_ns'])/1e6 for a,b in zip(track,track[1:])),default=None))
 
 
-def trial(args, client, phase, displaced, arm, name):
+def trial(args, client, phase, displaced, arm, name, prepared=None):
     import airsim
 
-    layout=route(args.direction)
-    pos,vel,gate,angle=scene(layout,phase,args.direction,displaced)
     period,model=ARMS[arm]
-    cfg=dict(layout=layout,reference_start_s=PHASES[phase],period_ms=period,model=model)
+    if prepared:
+        layout=prepared['layout']
+        pos,vel=state_at(layout,0)
+        gate=prepared['gate']
+        angle=prepared['gate_yaw']
+        cfg=dict(layout=layout,reference_start_s=0.,period_ms=period,model=model,
+                 anchor_ms=prepared['anchor_ms'])
+    else:
+        layout=route(args.direction)
+        pos,vel,gate,angle=scene(layout,phase,args.direction,displaced)
+        cfg=dict(layout=layout,reference_start_s=PHASES[phase],period_ms=period,model=model)
     spec=args.remote_dir.rstrip('/')+'/fixed.json'
     with (args.output/f'{name}.log').open('w',encoding='utf-8') as err, subprocess.Popen(
             remote(args,spec),stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=err,encoding='utf-8') as ps:
@@ -120,6 +128,8 @@ def trial(args, client, phase, displaced, arm, name):
                 raise RuntimeError('board program failed before READY')
             client.reset()
             client.simPause(False)
+            if prepared:
+                client.simSetWind(airsim.Vector3r(0.,0.,0.))
             client.enableApiControl(True,vehicle_name=VEHICLE)
             if not client.armDisarm(True,vehicle_name=VEHICLE):
                 raise RuntimeError('arming failed')
@@ -140,16 +150,23 @@ def trial(args, client, phase, displaced, arm, name):
                 client.simSetKinematics(initial,True,vehicle_name=VEHICLE)
                 stop=Event()
                 with ThreadPoolExecutor(max_workers=1) as pool:
-                    trace=pool.submit(collect,stop,args.sim_host,args.port)
+                    trace=pool.submit(collect,stop,args.sim_host,args.port,VEHICLE,bool(prepared))
                     try:
                         client.simPause(False)
                         stdout,_=ps.communicate(input='GO STUDY '+json.dumps(cfg)+'\n',timeout=9)
-                        if ps.returncode:
-                            raise RuntimeError('board program failed after GO')
+                    except subprocess.TimeoutExpired:
+                        ps.kill()
+                        stdout,_=ps.communicate()
                     finally:
-                        client.simPause(True)
                         stop.set()
+                        client.simPause(True)
+                    if prepared:
+                        (args.output/f'{name}.stdout').write_text(stdout,encoding='utf-8')
                     track=trace.result()
+                if ps.returncode or not stdout.strip():
+                    if prepared:
+                        (args.output/f'{name}.tracks.json').write_text(json.dumps(track),encoding='utf-8')
+                    raise RuntimeError(f'board program exited after GO ({ps.returncode})')
                 native=json.loads(stdout.splitlines()[-1])
                 score=geometry(track,gate,angle,args.width,layout,frame.object_names)
                 gates=dict(center=gate.center.tolist(),yaw=angle,width=args.width,height=HEIGHT,
