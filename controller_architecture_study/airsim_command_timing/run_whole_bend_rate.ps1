@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory=$true)][string]$Output,
     [string]$Binary,
+    [switch]$TurnScore,
     [string]$Python = 'F:/Airsim/AirSim/PythonClient/.venv/Scripts/python.exe',
     [string]$PlotPython = 'D:/files/PYTHON/cv_lab/Yolov8_Beginner_Demo-main/.venv/Scripts/python.exe'
 )
@@ -9,7 +10,9 @@ $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath (Join-Path $PSScriptRoot '../..')
 $Output = (Resolve-Path -LiteralPath $Output).Path
 $module = 'controller_architecture_study.airsim_command_timing.run_whole_bend_rate'
-if (Test-Path -LiteralPath "$Output/preflight") { throw 'Result directory already has attempts' }
+if ($TurnScore) { $module = 'controller_architecture_study.airsim_command_timing.run_turn_score' }
+$attempts = if ($TurnScore) { 'repeatability' } else { 'preflight' }
+if (Test-Path -LiteralPath "$Output/$attempts") { throw 'Result directory already has attempts' }
 $processes = ssh -o BatchMode=yes -o ConnectTimeout=5 vitis-vm 'ssh -o BatchMode=yes -o ConnectTimeout=5 axu3egb ps'
 if ($LASTEXITCODE -ne 0) { throw 'Board not reachable through Vitis' }
 if ($processes -match 'ps_central_admission|pool237_runner|ps_onboard|ps_adaptive|ps_obligation|tail_recovery|benchmark_segments') {
@@ -48,7 +51,9 @@ $Binary | Set-Content -LiteralPath "$Output/board_binary.txt"
     Tee-Object -FilePath "$Output/board_calendar_check.log"
 if ($LASTEXITCODE -ne 0) { throw 'Board tables differ from the frozen plan' }
 if (Get-NetTCPConnection -State Listen -LocalPort 41593 -ErrorAction SilentlyContinue) { throw '41593 is occupied' }
-$blocks = (Resolve-Path 'controller_architecture_study/results/central_partial_offload_20261201_002/Blocks_hold').Path
+$blocks = if ($TurnScore) { (Resolve-Path "$Output/Blocks_audit").Path } else {
+    (Resolve-Path 'controller_architecture_study/results/central_partial_offload_20261201_002/Blocks_hold').Path
+}
 $flags = ('"{0}/Blocks.uproject" /Game/FalconEmpty -game -unattended -RenderOffscreen -nosound -ResX=640 -ResY=400 -settings="{0}/diagnostic_settings.json"' -f $blocks)
 $sim = Start-Process -PassThru -WindowStyle Hidden -FilePath 'E:/epicGamesStrg/UE_4.27/Engine/Binaries/Win64/UE4Editor.exe' -ArgumentList $flags
 try {
@@ -70,9 +75,10 @@ if (Test-Path -LiteralPath "$Output/comparison.json") {
 import runpy
 import sys
 sys.path.append(sys.argv.pop(1))
-runpy.run_module('controller_architecture_study.airsim_command_timing.plot_whole_bend_rate',run_name='__main__')
+runpy.run_module('controller_architecture_study.airsim_command_timing.'+sys.argv.pop(1),run_name='__main__')
 '@
     $packages = Join-Path (Split-Path (Split-Path $Python)) 'Lib/site-packages'
-    $plot | & $PlotPython - $packages $Output
+    $plotModule = if ($TurnScore) { 'plot_turn_score' } else { 'plot_whole_bend_rate' }
+    $plot | & $PlotPython - $packages $plotModule $Output
     if ($LASTEXITCODE -ne 0) { throw 'Flights saved. Offline plots need a compatible Matplotlib environment' }
 }

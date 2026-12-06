@@ -15,7 +15,7 @@ import numpy as np
 from environment import Gate
 from gate_route import segment_gate_crossing
 from gate_visualization import spawn_gate_sequence
-from .probe_blocks import LocalRpc
+from .probe_blocks import LocalRpc, clock_bounds
 from .run_central_admission import remote
 
 
@@ -154,6 +154,12 @@ def trial(args, client, phase, displaced, arm, name, prepared=None):
                 initial.position=airsim.Vector3r(*pos)
                 initial.linear_velocity=airsim.Vector3r(*vel)
                 client.simSetKinematics(initial,True,vehicle_name=VEHICLE)
+                audit = {}
+                if prepared and prepared.get('adoption_audit'):
+                    with LocalRpc(args.port,args.sim_host) as rpc:
+                        rpc.call('falconFeatureAuditBegin',VEHICLE)
+                    reset = client.simGetGroundTruthKinematics(vehicle_name=VEHICLE).position
+                    audit['reset_position'] = [reset.x_val,reset.y_val,reset.z_val]
                 stop=Event()
                 with ThreadPoolExecutor(max_workers=1) as pool:
                     trace=pool.submit(collect,stop,args.sim_host,args.port,VEHICLE,bool(prepared))
@@ -174,11 +180,20 @@ def trial(args, client, phase, displaced, arm, name, prepared=None):
                         (args.output/f'{name}.tracks.json').write_text(json.dumps(track),encoding='utf-8')
                     raise RuntimeError(f'board program exited after GO ({ps.returncode})')
                 native=json.loads(stdout.splitlines()[-1])
+                if audit:
+                    try:
+                        with LocalRpc(args.port,args.sim_host) as rpc:
+                            audit['journal'] = json.loads(rpc.call('falconFeatureAudit',VEHICLE))
+                            audit['server_minus_host_ns'] = clock_bounds(rpc)
+                    except (OSError,RuntimeError,ValueError) as exc:
+                        audit['error'] = repr(exc)
                 score=geometry(track,gate,angle,args.width,layout,frame.object_names)
                 gates=dict(center=gate.center.tolist(),yaw=angle,width=args.width,height=HEIGHT,
                            half_body_with_clearance=BODY,thickness=THICKNESS,world_bars=gate_objects)
                 info=dict(phase=phase,displaced=displaced,arm=arm,initial_position=pos,initial_velocity=vel,
                           direction=args.direction,config=cfg,gate=gates,metrics=score,trace=track,**native)
+                if audit:
+                    info['adoption_audit']=audit
                 (args.output/f'{name}.json').write_text(json.dumps(info,indent=2)+'\n',encoding='utf-8')
                 return info
         finally:

@@ -5,6 +5,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <vector>
 
 namespace falcon_telemetry {
 struct Command {
@@ -26,7 +27,32 @@ class Sensor {
     std::uint64_t sample_ns_=0, adopted_=0, adopted_ns_=0;
     bool started_=false;
     Command pending_;
+    struct Receipt {
+        std::uint64_t id, previous, received, expires, taken=0, adopted=0;
+        bool accepted;
+    };
+    std::vector<Receipt> receipts_;
+    bool audit_=false;
 public:
+    void begin_audit() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        receipts_.clear();
+        receipts_.reserve(80);
+        audit_=true;
+    }
+    void mark_adopted(std::uint64_t id, std::uint64_t now) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (audit_ && !receipts_.empty() && receipts_.back().id==id)
+            receipts_.back().adopted=now;
+    }
+    std::string adoption_audit(const std::string& vehicle) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto rows=nlohmann::json::array();
+        for (const auto& r:receipts_)
+            rows.push_back({{"id",r.id},{"previous",r.previous},{"received_ns",r.received},
+                {"expires_ns",r.expires},{"taken_ns",r.taken},{"adopted_ns",r.adopted},{"accepted",r.accepted}});
+        return nlohmann::json({{"vehicle",vehicle},{"enabled",audit_},{"events",rows}}).dump();
+    }
     void configure(const std::string& layout, std::uint64_t origin_ns, double reference_start,
                    bool bootstrap=false) {
         if (!std::isfinite(reference_start) || reference_start<0.)
@@ -62,16 +88,18 @@ public:
             command.rates[3]<0.f || command.rates[3]>1.f) return false;
         for (float x:command.rates) if (!std::isfinite(x)) return false;
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!route_ || !route_->bootstrap || !sample_ns_ || (started_ && !adopted_) ||
-            command.previous!=adopted_ ||
-            pending_.id) return false;
-        pending_=command;
-        return true;
+        const bool accepted=route_ && route_->bootstrap && sample_ns_ && (!started_ || adopted_) &&
+            command.previous==adopted_ && !pending_.id;
+        if (audit_) receipts_.push_back({command.id,command.previous,now,command.expires,0,0,accepted});
+        if (accepted) pending_=command;
+        return accepted;
     }
     Command take(std::uint64_t now) {
         std::lock_guard<std::mutex> lock(mutex_);
         const auto command=pending_;
         pending_={};
+        if (audit_ && command.id && !receipts_.empty() && receipts_.back().id==command.id)
+            receipts_.back().taken=now;
         return now<command.expires ? command : Command{};
     }
     std::string packet(const std::string& vehicle) {

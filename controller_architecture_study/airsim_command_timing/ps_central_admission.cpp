@@ -503,15 +503,23 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
                 static_cast<float>(u.throttle)).as<bool>();
         } catch (const rpc::timeout&) {
             if (!whole_bend) throw;
+            row["command_rpc_return_ns"]=relative(now());
             row["status"]="command_rpc_timeout";
             requests.push_back(row);
             break;
         }
         row["receiver_accepted"]=accepted;
+        if (whole_bend) row["command_rpc_return_ns"]=relative(now());
         Sample receipt{};
+        unsigned polls=0;
         while (accepted && now()<cutoff) {
+            if (whole_bend) ++polls;
             if (read_sample(rpc,name,id,receipt)) break;
             until(now()+ms);
+        }
+        if (whole_bend) {
+            row["receipt_polls"]=polls;
+            row["receipt_check_end_ns"]=relative(now());
         }
         if (anchor && receipt.adopted && receipt.adopted>=sample.stamp) {
             row["adopt_server_ns"]=receipt.adopted;
@@ -551,6 +559,7 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
         {"server_origin_ns",clock.server_cutoff(origin)}};
     if (single_insert) result["planned_releases_ms"]=study_releases(study_config);
     if (model_contrast || whole_bend) result["planned_jobs"]=jobs;
+    if (whole_bend) result["ps_origin_ns"]=origin;
     return result;
 }
 // Frozen A/B calendars share this release-ordered executor. Adoption receipts
