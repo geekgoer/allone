@@ -20,6 +20,8 @@ using Ns = std::int64_t;
 namespace f = psfeatures;
 constexpr Ns ms=1000000;
 constexpr Ns period=180*ms, max_hold=240*ms, freshness=36*ms;
+constexpr Ns study_send_delay=20*ms, study_task_window=45*ms;
+constexpr Ns rate_begin=2460, rate_end=5460, rate_last_release=6360;
 constexpr std::size_t change_index=6;
 
 Ns now() { return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count(); }
@@ -288,6 +290,16 @@ std::vector<Ns> study_releases(const Json& config) {
             "invalid anchored single-aircraft study");
     require((period_ms==135 || period_ms==180 || period_ms==216) && (model==5 || model==11),
             "invalid single-aircraft study arm");
+    if (config.count("bend_period_ms")) {
+        const auto rate=config.at("bend_period_ms").get<Ns>();
+        require(anchor==3960*ms && period_ms==180 && model==5 && (rate==200 || rate==100 || rate==50) &&
+                !config.count("insert_ms") && !config.count("target_model"),"invalid whole-bend study");
+        std::vector<Ns> releases;
+        for (Ns t=0;t<rate_begin;t+=period/ms) releases.push_back(t);
+        for (Ns t=rate_begin;t<rate_end;t+=rate) releases.push_back(t);
+        for (Ns t=rate_end;t<=rate_last_release;t+=period/ms) releases.push_back(t);
+        return releases;
+    }
     const auto insert=config.value("insert_ms",0);
     require(!config.count("insert_ms") || (anchor==3960*ms && period_ms==180 && model==5 &&
                                            (insert==0 || insert==3690)), "invalid single insert");
@@ -328,6 +340,7 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
     const auto jobs=study ? study_jobs(study_config) : Json(nullptr);
     const bool single_insert=study && study_config.count("insert_ms");
     const bool model_contrast=study && study_config.count("target_model");
+    const bool whole_bend=study && study_config.count("bend_period_ms");
     const auto intervention=timing ? spec.at("timing_intervention") : Json(nullptr);
     const int intervention_round=timing ? intervention.at("round").get<int>() : -1;
     const int delay_ms=timing ? intervention.at("delay_ms").get<int>() : 0;
@@ -359,7 +372,7 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
     } else if (study) {
         for (const auto& job:jobs) {
             const Ns release=origin+job.at("release_ms").get<Ns>()*ms;
-            schedule.push_back({0,release,release,release+45*ms,job.at("model").get<int>()});
+            schedule.push_back({0,release,release,release+study_task_window,job.at("model").get<int>()});
         }
     } else for (int round=0;round<rounds;++round) for (int i=0;i<3;++i) {
         const Ns begin=origin+round*period+i*55*ms;
@@ -409,7 +422,7 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
                 {"old_release_ns",relative(change.release)},{"sample_ns",paired.stamp}});
         }
         until(cell.release);
-        const Ns actual_release=(single_insert || model_contrast) ? now() : 0;
+        const Ns actual_release=(single_insert || model_contrast || whole_bend) ? now() : 0;
         const Ns input_limit=std::min(cell.end-10*ms,cell.release+22*ms);
         const auto id=std::uint64_t(index+1);
         const auto& original=burst ? cell : baseline[study ? index : index/names.size()*names.size()+std::size_t(cell.vehicle)];
@@ -450,9 +463,9 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
         if (burst && spent_us+model5_reserve_us>fleet.at("budget_us").get<int>()) {
             row["status"]="dpu_budget_exhausted"; requests.push_back(row); break;
         }
-        const auto dpu_started=model_contrast ? now() : ready;
+        const auto dpu_started=(model_contrast || whole_bend) ? now() : ready;
         const auto output=dpu.infer(cell.model,input);
-        if (model_contrast) row["inferred_model"]=cell.model;
+        if (model_contrast || whole_bend) row["inferred_model"]=cell.model;
         const auto dpu_done=now();
         row["dpu_start_ns"]=relative(dpu_started);
         row["dpu_done_ns"]=relative(dpu_done);
@@ -476,16 +489,24 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
         if (delayed_slot) until(dpu_done+delay_ms*ms);
         // Identical command-send target for both model sizes. Start looking
         // for a fresh input at the same release in both arms.
-        if (study) until(cell.release+20*ms);
+        if (study) until(cell.release+study_send_delay);
         if (burst) until(cell.release+8*ms);
         row["command_send_ns"]=relative(now());
         if (now()>=cutoff) {
             row["status"]="late_after_intervention"; requests.push_back(row); break;
         }
-        const auto accepted=rpc.call("falconFeatureCommand",name,id,version,
-            std::uint64_t(clock.server_cutoff(cutoff)),static_cast<float>(u.roll_rate),
-            static_cast<float>(u.pitch_rate),static_cast<float>(u.yaw_rate),
-            static_cast<float>(u.throttle)).as<bool>();
+        bool accepted=false;
+        try {
+            accepted=rpc.call("falconFeatureCommand",name,id,version,
+                std::uint64_t(clock.server_cutoff(cutoff)),static_cast<float>(u.roll_rate),
+                static_cast<float>(u.pitch_rate),static_cast<float>(u.yaw_rate),
+                static_cast<float>(u.throttle)).as<bool>();
+        } catch (const rpc::timeout&) {
+            if (!whole_bend) throw;
+            row["status"]="command_rpc_timeout";
+            requests.push_back(row);
+            break;
+        }
         row["receiver_accepted"]=accepted;
         Sample receipt{};
         while (accepted && now()<cutoff) {
@@ -513,15 +534,23 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
         row["status"]="adopted";
         requests.push_back(row);
     }
-    if (study || burst) until(origin+anchor+1440*ms);
-    const auto final_clock=calibrate(rpc);
-    const bool clocks_consistent=std::max(clock.low,final_clock.low)<=std::min(clock.high,final_clock.high);
+    if (whole_bend) until(origin+rate_last_release*ms+study_task_window);
+    else if (study || burst) until(origin+anchor+1440*ms);
+    Json final_offset=nullptr;
+    bool clocks_consistent=false;
+    try {
+        const auto final_clock=calibrate(rpc);
+        final_offset={final_clock.low,final_clock.high};
+        clocks_consistent=std::max(clock.low,final_clock.low)<=std::min(clock.high,final_clock.high);
+    } catch (const std::exception&) {
+        if (!whole_bend) throw;
+    }
     Json result={{"adaptive",adaptive},{"joint",joint},{"timing",timing},{"clock_consistent",clocks_consistent},
-        {"clock_offset_ns",{clock.low,clock.high}},{"final_clock_offset_ns",{final_clock.low,final_clock.high}},
+        {"clock_offset_ns",{clock.low,clock.high}},{"final_clock_offset_ns",final_offset},
         {"requests",requests},{"decisions",decisions},{"dpu",dpu.identity()},
         {"server_origin_ns",clock.server_cutoff(origin)}};
     if (single_insert) result["planned_releases_ms"]=study_releases(study_config);
-    if (model_contrast) result["planned_jobs"]=jobs;
+    if (model_contrast || whole_bend) result["planned_jobs"]=jobs;
     return result;
 }
 // Frozen A/B calendars share this release-ordered executor. Adoption receipts
@@ -757,6 +786,17 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
 
 int main(int argc,char** argv) {
     try {
+        if (argc==2 && std::string(argv[1])=="--whole-bend-calendars") {
+            Json cfg={{"anchor_ms",3960},{"period_ms",180},{"model",5}};
+            Json tables;
+            for (const auto rate:{200,100,50}) {
+                cfg["bend_period_ms"]=rate;
+                tables[std::to_string(rate)]=study_jobs(cfg);
+            }
+            std::cout << Json{{"calendars",tables},{"limits_ms",{{"send_floor",study_send_delay/ms},
+                {"task",study_task_window/ms},{"freshness",freshness/ms},{"hold",max_hold/ms}}}}.dump() << '\n';
+            return 0;
+        }
         if (argc==2 && std::string(argv[1])=="--single-model-calendars") {
             Json cfg={{"anchor_ms",3960},{"period_ms",180},{"model",5},{"target_model",5}};
             const auto baseline=study_jobs(cfg);
