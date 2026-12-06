@@ -2,6 +2,7 @@ param(
     [Parameter(Mandatory=$true)][string]$Output,
     [string]$Binary,
     [switch]$TurnScore,
+    [switch]$ContinueTurnScore,
     [string]$Python = 'F:/Airsim/AirSim/PythonClient/.venv/Scripts/python.exe',
     [string]$PlotPython = 'D:/files/PYTHON/cv_lab/Yolov8_Beginner_Demo-main/.venv/Scripts/python.exe'
 )
@@ -10,8 +11,16 @@ $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath (Join-Path $PSScriptRoot '../..')
 $Output = (Resolve-Path -LiteralPath $Output).Path
 $module = 'controller_architecture_study.airsim_command_timing.run_whole_bend_rate'
+if ($ContinueTurnScore) { $TurnScore = $true }
 if ($TurnScore) { $module = 'controller_architecture_study.airsim_command_timing.run_turn_score' }
 $attempts = if ($TurnScore) { 'repeatability' } else { 'preflight' }
+$plotOutput = $Output
+$terminal = "$Output/terminal.log"
+if ($ContinueTurnScore) {
+    $attempts = 'continuation'
+    $plotOutput = "$Output/continuation"
+    $terminal = "$Output/continuation_terminal.log"
+}
 if (Test-Path -LiteralPath "$Output/$attempts") { throw 'Result directory already has attempts' }
 $processes = ssh -o BatchMode=yes -o ConnectTimeout=5 vitis-vm 'ssh -o BatchMode=yes -o ConnectTimeout=5 axu3egb ps'
 if ($LASTEXITCODE -ne 0) { throw 'Board not reachable through Vitis' }
@@ -65,12 +74,13 @@ try {
         Start-Sleep -Milliseconds 700
     }
     if (-not $listener) { throw 'Blocks readiness timed out' }
-    & $Python -u -m $module run $Output --binary $Binary | Tee-Object -FilePath "$Output/terminal.log"
+    if ($ContinueTurnScore) { $module = 'controller_architecture_study.airsim_command_timing.continue_turn_score' }
+    & $Python -u -m $module run $Output --binary $Binary | Tee-Object -FilePath $terminal
     if ($LASTEXITCODE -ne 0) { throw 'Flight runner failed. Keep the raw files and terminal log' }
 } finally {
     if (-not $sim.HasExited) { Stop-Process -InputObject $sim -ErrorAction SilentlyContinue }
 }
-if (Test-Path -LiteralPath "$Output/comparison.json") {
+if (Test-Path -LiteralPath "$plotOutput/comparison.json") {
     $plot = @'
 import runpy
 import sys
@@ -79,6 +89,6 @@ runpy.run_module('controller_architecture_study.airsim_command_timing.'+sys.argv
 '@
     $packages = Join-Path (Split-Path (Split-Path $Python)) 'Lib/site-packages'
     $plotModule = if ($TurnScore) { 'plot_turn_score' } else { 'plot_whole_bend_rate' }
-    $plot | & $PlotPython - $packages $plotModule $Output
+    $plot | & $PlotPython - $packages $plotModule $plotOutput
     if ($LASTEXITCODE -ne 0) { throw 'Flights saved. Offline plots need a compatible Matplotlib environment' }
 }
