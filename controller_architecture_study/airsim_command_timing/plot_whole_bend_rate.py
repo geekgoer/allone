@@ -19,6 +19,7 @@ RATE_STYLES={200:('#0072B2','-'),100:('#D55E00','--'),50:('#009E73','-.')}
 def draw_cost(out,runs):
     fig,ax=plt.subplots(figsize=(8,5),layout='constrained')
     omitted=[]
+    never_entered=[]
     for route,(color,label) in STYLES.items():
         centers=[]
         for rate in RATES:
@@ -28,6 +29,9 @@ def draw_cost(out,runs):
                 if name not in runs:
                     continue
                 run=runs[name]
+                if run.get('window_published')==0:
+                    never_entered.append(f'{label} {rate} ms 区组{k}')
+                    continue
                 mean=run.get('trajectory',{}).get('mean_cm')
                 if mean is None:
                     omitted.append(f'{label} {rate} ms 区组{k}')
@@ -48,11 +52,13 @@ def draw_cost(out,runs):
     ax.set(xlabel='窗口 DPU API 时间（ms）',ylabel='三秒内平均绝对横偏（cm）',
            title=title+' · 合成校验' if out.name=='synthetic_checks' else title)
     ax.margins(x=.09)
-    ax.legend(frameon=False)
+    ax.legend(frameon=False,loc='center right')
     fig.text(.5,.005,'○ 区组1　□ 区组2　△ 区组3　× 时序失败、接触或漏门'
+             + ('\n窗口前停发，未计入曲线：'+'、'.join(never_entered) if never_entered else '')
              + ('\n缺完整轨迹：'+'、'.join(omitted) if omitted else ''),
              ha='center',va='bottom',wrap=True,fontsize=9)
-    fig.get_layout_engine().set(rect=(0,.12 if omitted else .04,1,.88 if omitted else .96))
+    bottom={0:.04,1:.09,2:.13}[bool(never_entered)+bool(omitted)]
+    fig.get_layout_engine().set(rect=(0,bottom,1,1-bottom))
     fig.savefig(out/'quality_vs_dpu.png',dpi=180)
     plt.close(fig)
 
