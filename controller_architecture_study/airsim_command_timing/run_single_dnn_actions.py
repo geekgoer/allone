@@ -117,6 +117,8 @@ def trial(args, client, phase, displaced, arm, name, prepared=None):
                  anchor_ms=prepared['anchor_ms'])
         if 'insert_ms' in prepared:
             cfg['insert_ms']=prepared['insert_ms']
+        if 'target_model' in prepared:
+            cfg['target_model']=prepared['target_model']
     else:
         layout=route(args.direction)
         pos,vel,gate,angle=scene(layout,phase,args.direction,displaced)

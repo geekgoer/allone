@@ -38,9 +38,9 @@ def freeze(source,out):
     write_json(folder/'sha256.json',{'protocol.json':digest(folder/'protocol.json')})
 
 
-def board_calendars(args):
+def board_calendars(args,flag='--single-insert-calendars'):
     board=['ssh','-o','BatchMode=yes','-o','ConnectTimeout=5',args.board,
-           shlex.join([args.binary,'--single-insert-calendars'])]
+           shlex.join([args.binary,flag])]
     command=['ssh','-o','BatchMode=yes','-o','ConnectTimeout=5',args.jump,shlex.join(board)] if args.jump else board
     return json.loads(subprocess.check_output(command,text=True,timeout=18))
 
@@ -53,17 +53,17 @@ def lateral_cm(pos,layout):
     return abs(100*(pos[1]-reference(layout,pos[0]/SPEED)[1]))
 
 
-def trajectory(track,origin,layout,start):
-    states=[aligned_state(track,origin+t*MS,float('inf'),50*MS) for t in GRID]
+def trajectory(track,origin,layout,start,grid=GRID):
+    states=[aligned_state(track,origin+t*MS,float('inf'),50*MS) for t in grid]
     values=[float(lateral_cm(s['position'],layout)) if s else None for s in states]
     initial=lateral_cm(start['position'],layout) if start else None
     if None in values:
         return dict(grid_cm=values,initial_cm=initial,peak_cm=None,growth_cm=None,stop_ms=None,
                     missing_points=values.count(None))
-    stop=next((GRID[i] for i in range(len(values)-3)
+    stop=next((grid[i] for i in range(len(values)-3)
                if all(values[j]>=values[j+1] for j in range(i,i+3))),None)
     peak=max(values)
-    return dict(grid_cm=values,initial_cm=initial,peak_cm=peak,peak_ms=GRID[values.index(peak)],
+    return dict(grid_cm=values,initial_cm=initial,peak_cm=peak,peak_ms=grid[values.index(peak)],
                 growth_cm=float(peak-initial) if initial is not None else None,stop_ms=stop,missing_points=0,
                 max_bracket_ms=max(s['bracket_ms'] for s in states))
 

@@ -300,6 +300,18 @@ std::vector<Ns> study_releases(const Json& config) {
     return releases;
 }
 
+Json study_jobs(const Json& config) {
+    const auto model=config.at("model").get<int>();
+    const auto target=config.value("target_model",model);
+    require(!config.count("target_model") || (config.at("anchor_ms")==3960 &&
+            config.at("period_ms")==180 && model==5 && (target==5 || target==11) &&
+            !config.count("insert_ms")), "invalid single model contrast");
+    Json jobs=Json::array();
+    for (const auto t:study_releases(config))
+        jobs.push_back({{"release_ms",t},{"model",t==3780 ? target : model}});
+    return jobs;
+}
+
 Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
     const auto clock=calibrate(rpc);
     const bool study=spec.count("single_study")!=0;
@@ -312,10 +324,10 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
     const bool timing=spec.count("timing_intervention")!=0;
     require(!study || (!adaptive && !joint && !timing),"single study cannot change the fleet plan");
     const auto study_config=study ? spec.at("single_study") : Json(nullptr);
-    const int study_model=study ? study_config.at("model").get<int>() : 5;
     const Ns anchor=study ? study_config.value("anchor_ms",0)*ms : 0;
-    const auto releases=study ? study_releases(study_config) : std::vector<Ns>{};
+    const auto jobs=study ? study_jobs(study_config) : Json(nullptr);
     const bool single_insert=study && study_config.count("insert_ms");
+    const bool model_contrast=study && study_config.count("target_model");
     const auto intervention=timing ? spec.at("timing_intervention") : Json(nullptr);
     const int intervention_round=timing ? intervention.at("round").get<int>() : -1;
     const int delay_ms=timing ? intervention.at("delay_ms").get<int>() : 0;
@@ -345,9 +357,9 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
         require(!adaptive && !timing && !joint && !study,"use plain fixed spec with fleet burst");
         schedule=burst_table(origin,-1);
     } else if (study) {
-        for (const auto t:releases) {
-            const Ns release=origin+t*ms;
-            schedule.push_back({0,release,release,release+45*ms,study_model});
+        for (const auto& job:jobs) {
+            const Ns release=origin+job.at("release_ms").get<Ns>()*ms;
+            schedule.push_back({0,release,release,release+45*ms,job.at("model").get<int>()});
         }
     } else for (int round=0;round<rounds;++round) for (int i=0;i<3;++i) {
         const Ns begin=origin+round*period+i*55*ms;
@@ -397,7 +409,7 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
                 {"old_release_ns",relative(change.release)},{"sample_ns",paired.stamp}});
         }
         until(cell.release);
-        const Ns actual_release=single_insert ? now() : 0;
+        const Ns actual_release=(single_insert || model_contrast) ? now() : 0;
         const Ns input_limit=std::min(cell.end-10*ms,cell.release+22*ms);
         const auto id=std::uint64_t(index+1);
         const auto& original=burst ? cell : baseline[study ? index : index/names.size()*names.size()+std::size_t(cell.vehicle)];
@@ -406,7 +418,7 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
                   {"reserved_end_ns",relative(cell.end)},{"release_ns",relative(cell.release)},
                   {"original_release_ns",relative(original.release)},{"model",cell.model},
                   {"tag",id},{"previous_tag",version}};
-        if (single_insert) row["actual_release_ns"]=relative(actual_release);
+        if (actual_release) row["actual_release_ns"]=relative(actual_release);
         if (burst) row.erase("original_release_ns"); // Extra call has no baseline counterpart.
         Sample sample{};
         while (now()<input_limit) {
@@ -438,9 +450,11 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
         if (burst && spent_us+model5_reserve_us>fleet.at("budget_us").get<int>()) {
             row["status"]="dpu_budget_exhausted"; requests.push_back(row); break;
         }
+        const auto dpu_started=model_contrast ? now() : ready;
         const auto output=dpu.infer(cell.model,input);
+        if (model_contrast) row["inferred_model"]=cell.model;
         const auto dpu_done=now();
-        row["dpu_start_ns"]=relative(ready);
+        row["dpu_start_ns"]=relative(dpu_started);
         row["dpu_done_ns"]=relative(dpu_done);
         row["dpu_reported_us"]=output.end_us-output.start_us;
         if (study || burst) row["dpu_run_us"]=output.run_end_us-output.run_start_us;
@@ -506,7 +520,8 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
         {"clock_offset_ns",{clock.low,clock.high}},{"final_clock_offset_ns",{final_clock.low,final_clock.high}},
         {"requests",requests},{"decisions",decisions},{"dpu",dpu.identity()},
         {"server_origin_ns",clock.server_cutoff(origin)}};
-    if (single_insert) result["planned_releases_ms"]=releases;
+    if (single_insert) result["planned_releases_ms"]=study_releases(study_config);
+    if (model_contrast) result["planned_jobs"]=jobs;
     return result;
 }
 // Frozen A/B calendars share this release-ordered executor. Adoption receipts
@@ -742,6 +757,13 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
 
 int main(int argc,char** argv) {
     try {
+        if (argc==2 && std::string(argv[1])=="--single-model-calendars") {
+            Json cfg={{"anchor_ms",3960},{"period_ms",180},{"model",5},{"target_model",5}};
+            const auto baseline=study_jobs(cfg);
+            cfg["target_model"]=11;
+            std::cout << Json{{"baseline",baseline},{"swap",study_jobs(cfg)}}.dump() << '\n';
+            return 0;
+        }
         if (argc==2 && std::string(argv[1])=="--single-insert-calendars") {
             Json cfg={{"anchor_ms",3960},{"period_ms",180},{"model",5},{"insert_ms",0}};
             const auto baseline=study_releases(cfg);
