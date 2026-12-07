@@ -4,6 +4,7 @@ param(
     [switch]$TurnScore,
     [switch]$ContinueTurnScore,
     [switch]$WholeTurnModels,
+    [switch]$RepeatBendModels,
     [string]$Python = 'F:/Airsim/AirSim/PythonClient/.venv/Scripts/python.exe',
     [string]$PlotPython = 'D:/files/PYTHON/cv_lab/Yolov8_Beginner_Demo-main/.venv/Scripts/python.exe'
 )
@@ -25,6 +26,11 @@ if ($ContinueTurnScore) {
 if ($WholeTurnModels) {
     if ($TurnScore) { throw 'Choose a single experiment' }
     $module = 'controller_architecture_study.airsim_command_timing.run_turn_models'
+}
+if ($RepeatBendModels) {
+    if ($TurnScore -or $WholeTurnModels) { throw 'Choose a single experiment' }
+    $module = 'controller_architecture_study.airsim_command_timing.repeat_bend_models'
+    $attempts = 'formal'
 }
 if (Test-Path -LiteralPath "$Output/$attempts") { throw 'Result directory already has attempts' }
 $processes = ssh -o BatchMode=yes -o ConnectTimeout=5 vitis-vm 'ssh -o BatchMode=yes -o ConnectTimeout=5 axu3egb ps'
@@ -65,7 +71,7 @@ $Binary | Set-Content -LiteralPath "$Output/board_binary.txt"
     Tee-Object -FilePath "$Output/board_calendar_check.log"
 if ($LASTEXITCODE -ne 0) { throw 'Board tables differ from the frozen plan' }
 if (Get-NetTCPConnection -State Listen -LocalPort 41593 -ErrorAction SilentlyContinue) { throw '41593 is occupied' }
-$blocks = if ($TurnScore -or $WholeTurnModels) { (Resolve-Path "$Output/Blocks_audit").Path } else {
+$blocks = if ($TurnScore -or $WholeTurnModels -or $RepeatBendModels) { (Resolve-Path "$Output/Blocks_audit").Path } else {
     (Resolve-Path 'controller_architecture_study/results/central_partial_offload_20261201_002/Blocks_hold').Path
 }
 $flags = ('"{0}/Blocks.uproject" /Game/FalconEmpty -game -unattended -RenderOffscreen -nosound -ResX=640 -ResY=400 -settings="{0}/diagnostic_settings.json"' -f $blocks)
@@ -85,7 +91,7 @@ try {
 } finally {
     if (-not $sim.HasExited) { Stop-Process -InputObject $sim -ErrorAction SilentlyContinue }
 }
-if (-not $WholeTurnModels -and (Test-Path -LiteralPath "$plotOutput/comparison.json")) {
+if (-not ($WholeTurnModels -or $RepeatBendModels) -and (Test-Path -LiteralPath "$plotOutput/comparison.json")) {
     $plot = @'
 import runpy
 import sys
