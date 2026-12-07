@@ -58,3 +58,7 @@ PS 在下一次可改的发布之前准备候选。收到与当前命令匹配�
 从 [PS 全航程入口](../../controller_architecture_study/airsim_command_timing/ps_central_admission.cpp)、[局部日历](../../controller_architecture_study/airsim_command_timing/joint_calendar.hpp)、[单机对照与复算](../../controller_architecture_study/airsim_command_timing/joint18_single_stage.py)及[评分器](../../controller_architecture_study/airsim_command_timing/turn_score.py)开始。基于 main，新建独立结果目录。在同一份冻结清单里存基线、规则、容差、对照顺序、留出边界和分母。开发可并行，真板与 Blocks 串行使用。试飞前确认资源空闲；新部署使用本线目录。保留板端共享模型、迁移基线及另一条线的 tail_recovery、tail_rpc、tail_take 和 /run/tail_* 文件。无板时先完成回放、回归、编译与冻结清单，留下启动和续跑命令。
 
 结束只交一份验收报告放在 docs/tmp，原始证据放在本轮 results。报告开头回答三个问题：现场切回是否胜过固定切点；真实争用下哪架的命令更早采用、另一架付出什么；与全程固定相比究竟改善跟踪、节省算力，还是只验证了机制。附逐场与逐对表、失败记录、时钟误差、可复算的原始文件索引及提交号。更新协作看板和变更日志。上一轮结果仅用作开发依据，不并入本轮留出分母。
+
+## 执行结果
+
+单机 16 场、双机 12 场及 1 场机制预检、三机开发 4 场、正式 A/B/C 18 场均按计划保留首跑。单机现场切回只以“相对固定 9、保持相近轨迹且节约算力”入围；三机开发通过后完成正式组。双机测到真板段间交接及两机采用，但三种规则均按时，没有两组可比的闭环收益。正式 C 共装入 25 次，两条短窗换模均兑现，跟踪未胜过固定 A，设备节省小，未胜过路线 B 的整体取舍。[独立验收](Route-B状态切回与双机DPU争用验收_20261207.md)
