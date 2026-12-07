@@ -118,7 +118,7 @@ def summarize(folder):
                 error=read(folder/'failure.json').get('error') if (folder/'failure.json').exists() else None)
 
 
-def fly(args, client, folder, case, calendar, budget, order_probe=0, observation_ms=0, period_window=None):
+def fly(args, client, folder, case, calendar, budget, order_probe=0, observation_ms=0, period_window=None, joint18=None):
     import airsim
 
     folder.mkdir()
@@ -130,6 +130,8 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
         cfg['observation_ms']=observation_ms
     if period_window:
         cfg['period_window']=period_window
+    if joint18 is not None:
+        cfg['joint18']=joint18
     write_json(folder/'config.json',dict(case=case,binary=args.binary,**cfg))
     with (folder/'board.log').open('w',encoding='utf-8') as err, subprocess.Popen(
             remote(args,args.remote_dir+'/fixed.json'),stdin=subprocess.PIPE,stdout=subprocess.PIPE,
@@ -163,9 +165,13 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
                     initial.position=airsim.Vector3r(*(float(x) for x in reference(case['layouts'][i],0)))
                     initial.linear_velocity=airsim.Vector3r(*(float(x) for x in reference(case['layouts'][i],0,1)))
                     client.simSetKinematics(initial,True,vehicle_name=name)
+                if joint18 is not None:
+                    for name in VEHICLES:
+                        client.client.call('falconFeatureAuditBegin',name)
                 stop=Event()
                 with ThreadPoolExecutor(max_workers=3) as pool:
-                    futures=[pool.submit(collect,stop,args.sim_host,args.port,v,bool(period_window)) for v in VEHICLES]
+                    futures=[pool.submit(collect,stop,args.sim_host,args.port,v,bool(period_window) or joint18 is not None)
+                             for v in VEHICLES]
                     try:
                         client.simPause(False)
                         stdout,_=board.communicate(input='GO ROUTE '+json.dumps(cfg)+'\n',timeout=38)
@@ -183,6 +189,14 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
                         (folder/f'{name}_trace_error.txt').write_text(repr(e),encoding='utf-8')
                 write_json(folder/'tracks.json',tracks)
                 (folder/'board.stdout').write_text(stdout,encoding='utf-8')
+                if joint18 is not None:
+                    audits={}
+                    for name in VEHICLES:
+                        try:
+                            audits[name]=json.loads(client.client.call('falconFeatureAudit',name))
+                        except Exception as e:
+                            audits[name]=dict(error=repr(e))
+                    write_json(folder/'adoption_audit.json',audits)
                 if board.returncode or not stdout.strip():
                     raise RuntimeError(f'board command exited {board.returncode}')
                 write_json(folder/'result.json',json.loads(stdout.splitlines()[-1]))

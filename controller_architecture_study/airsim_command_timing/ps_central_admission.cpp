@@ -1,6 +1,7 @@
 // Three virtual aircraft, one physical DPU. A finite pilot for one local
 // release/model change with protected outside reservations.
 #include "features/features.hpp"
+#include "joint_live.hpp"
 #include "local_dpu.hpp"
 #include <rpc/client.h>
 #include <rpc/rpc_error.h>
@@ -319,6 +320,13 @@ Json study_jobs(const Json& config) {
     const auto model=config.at("model").get<int>();
     const auto target=config.value("target_model",model);
     const auto window_model=config.value("window_model",model);
+    const auto stage=config.value("stage_upgrade",Json(nullptr));
+    if (!stage.is_null()) {
+        require(config.value("bend_period_ms",0)==100 && !config.count("window_model") && !config.count("target_model") &&
+                stage.at("model").get<int>()>=1 && stage.at("model").get<int>()<=18 &&
+                stage.at("begin_ms").get<Ns>()>=0 && stage.at("end_ms").get<Ns>()<=rate_last_release+1 &&
+                stage.at("begin_ms").get<Ns>()<stage.at("end_ms").get<Ns>(), "invalid stage model interval");
+    }
     require(!config.count("window_model") || (config.value("bend_period_ms",0)==100 &&
             (window_model==5 || window_model==13 || window_model==11)), "invalid whole-turn model contrast");
     require(!config.count("target_model") || (config.at("anchor_ms")==3960 &&
@@ -326,7 +334,8 @@ Json study_jobs(const Json& config) {
             !config.count("insert_ms")), "invalid single model contrast");
     Json jobs=Json::array();
     for (const auto t:study_releases(config)) {
-        const int selected=rate_begin<=t && t<rate_end ? window_model : model;
+        const int selected=!stage.is_null() && stage.at("begin_ms").get<Ns>()<=t && t<stage.at("end_ms").get<Ns>() ?
+            stage.at("model").get<int>() : rate_begin<=t && t<rate_end ? window_model : model;
         jobs.push_back({{"release_ms",t},{"model",config.count("target_model") && t==3780 ? target : selected}});
     }
     return jobs;
@@ -578,7 +587,7 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
 }
 // Frozen A/B calendars share this release-ordered executor. Adoption receipts
 // may arrive when collecting the next input for the same aircraft.
-Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdpu::LocalDpu& dpu) {
+Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdpu::LocalDpu& dpu, bool joint18_mode=false) {
     const auto clock=calibrate(rpc);
     const Ns origin=now()+110*ms;
     const Ns horizon=config.at("duration_ms").get<Ns>()*ms;
@@ -587,11 +596,14 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
     const auto calibration=f::Calibration::from_json(spec.at("calibration"));
     const std::array<std::string,3> vehicles{{"Drone1","Drone2","Drone3"}};
     auto calendar=config.at("jobs");
+    const auto joint_cfg=config.value("joint18",Json(nullptr));
+    const bool local=!joint_cfg.is_null();
+    require(!local || joint18_mode,"joint route requires all-model runtime");
     const int order_probe=config.value("order_probe",0);
     constexpr Ns probe_release=17310*ms;
     require(order_probe>=0 && order_probe<=2,"invalid order probe");
     require(horizon==24000*ms && response==55*ms && budget>0 && reserve>0 &&
-            !calendar.empty() && calendar.size()<=std::size_t(budget/reserve),"bad full-route budget or horizon");
+            !calendar.empty() && (local || calendar.size()<=std::size_t(budget/reserve)),"bad full-route budget or horizon");
     Ns previous_release=-1;
     int previous_priority=-1;
     const auto vehicle_index=[&](const Json& job) {
@@ -616,14 +628,36 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
         observe=observation_ms*ms;
     }
     require(!observe || (0<observe && observe<horizon && !order_probe),"unsupported period observation");
+    require(!local || (!observe && !order_probe),"use separate experiments for joint mode and old probes");
+    const auto costs=local ? joint_cfg.at("costs") : Json::object();
+    auto unit_cost=[&](int m, const char* field) {
+        return costs.at(std::to_string(m)).at(field).get<Ns>();
+    };
+    std::vector<joint18::Job> booked;
     for (const auto& job:calendar) {
         const auto release=job.at("release_ms").get<Ns>()*ms;
         const int priority=job.at("priority");
-        require(priority>=0 && priority<3 && vehicle_index(job)<3 && job.at("model")==5 &&
+        const int model=job.at("model");
+        require(priority>=0 && priority<3 && vehicle_index(job)<3 &&
+                (local ? model>=1 && model<=18 : model==5) &&
                 release>=0 && release<horizon && (release>previous_release ||
                 (release==previous_release && priority>previous_priority)),"malformed release calendar");
         previous_release=release; previous_priority=priority;
+        if (local) booked.push_back({unsigned(booked.size()+1),vehicle_index(job),model,priority,release/1000,0,
+                                    (release+response)/1000,unit_cost(model,"api_us"),unit_cost(model,"service_us")});
     }
+    joint18::Calendar agenda(booked);
+    require(!local || agenda.remaining()<=budget,"joint base exceeds device budget");
+    Json joint_decisions=Json::array();
+    std::array<joint18::State,3> matched_state{};
+    std::array<Sample,3> latest{};
+    std::array<Ns,3> last_plan{{-horizon,-horizon,-horizon}};
+    std::vector<f::Trajectory> guides;
+    if (local) for (const auto& layout:config.at("layouts")) guides.push_back(f::Trajectory::from_layout(layout));
+    const auto windows=local ? joint_cfg.at("windows") : Json::array();
+    const std::string evaluation=local ? joint_cfg.at("mode").get<std::string>() : "legacy";
+    require(!local || evaluation=="fixed" || evaluation=="shadow" || evaluation=="mechanism" || evaluation=="online",
+            "invalid joint mode");
     for (std::size_t i=0;i<vehicles.size();++i)
         require(rpc.call("falconFeatureInitialize",vehicles[i],config.at("layouts").at(i).dump(),
                          std::uint64_t(clock.server_cutoff(origin)),0.).as<bool>(),"route initialization failed");
@@ -646,11 +680,17 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
         adopted[plane]=sample.adopted;
         pending[plane]=0;
     };
+    auto cache=[&](int plane, const Sample& sample) {
+        latest[plane]=sample;
+        matched_state[plane]={sample.id,version[plane],rel(clock.earliest(sample.stamp))/1000,
+                             sample.id ? rel(clock.earliest(sample.adopted))/1000 : 0};
+    };
     const auto get_input=[&](int plane,Ns release,Ns input_limit,Sample& sample) {
         const auto& name=vehicles[plane];
         while (now()<input_limit) {
             if (read_sample(rpc,name,version[plane],sample,pending[plane])) {
                 reconcile(plane,sample);
+                if (local) cache(plane,sample);
                 if (clock.earliest(sample.stamp)>=release && clock.latest(sample.stamp)<=now() &&
                     now()<input_limit) {
                     if (pending[plane]) pending[plane]=0;
@@ -665,8 +705,20 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
     std::array<Ns,3> prepared_ns{};
     Json probe=nullptr;
     Json observation=nullptr;
+    Ns next_slot=0;
     for (std::size_t index=0;index<calendar.size();++index) {
-        const Ns release=origin+calendar[index].at("release_ms").get<Ns>()*ms;
+        joint18::Job current{};
+        Json scheduled=calendar[index];
+        if (local) {
+            const auto id=agenda.next(next_slot);
+            require(id!=0,"joint agenda exhausted early");
+            current=agenda.at(id);
+            next_slot=current.start+1;
+            scheduled={{"vehicle",vehicles[current.vehicle]},{"stable_job_id",current.id},
+                       {"release_ms",current.release/1000},{"priority",current.priority},{"model",current.model},
+                       {"reserved_start_us",current.start},{"slot_due_us",current.due}};
+        }
+        const Ns release=origin+scheduled.at("release_ms").get<Ns>()*ms;
         if (observe && observation.is_null() && release>origin+observe) {
             until(origin+observe);
             const Ns started=now();
@@ -686,7 +738,8 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
             }
             observation={{"started_ns",rel(started)},{"finished_ns",rel(now())},{"packets",packets},{"window",window}};
         }
-        until(release);
+        until(local ? origin+current.start*1000 : release);
+        if (local) agenda.publish(current.id);
         if (order_probe && probe.is_null() && release-origin==probe_release) {
             require(index+1<calendar.size() && calendar[index+1].at("release_ms")==calendar[index].at("release_ms") &&
                     vehicle_index(calendar[index])==0 && vehicle_index(calendar[index+1])==2,
@@ -704,8 +757,9 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
                    {"both_ready",both},{"swapped",both && order_probe==2},
                    {"reason",both ? "two_matching_inputs" : "input_or_path_budget"}};
             if (both && order_probe==2) std::swap(calendar[index],calendar[index+1]);
+            scheduled=calendar[index];
         }
-        const auto& job=calendar[index];
+        const auto& job=scheduled;
         const int plane=vehicle_index(job);
         const auto tag=std::uint64_t(rows.size()+1);
         const auto& name=vehicles[plane];
@@ -727,7 +781,8 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
             rows.push_back(row);
             continue;
         }
-        const auto cutoff=std::min(release+response,clock.earliest(sample.stamp)+freshness);
+        Ns cutoff=std::min(local ? origin+current.due*1000 : release+response,clock.earliest(sample.stamp)+freshness);
+        if (local && adopted[plane]) cutoff=std::min(cutoff,clock.earliest(adopted[plane])+250*ms);
         row["ready_ns"]=rel(ready_ns);
         row["sample_server_ns"]=sample.stamp;
         row["sample_adopted_id"]=sample.id;
@@ -735,23 +790,29 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
         row["velocity"]=sample.velocity;
         row["quaternion"]=sample.quaternion;
         row["cutoff_ns"]=rel(cutoff);
-        if (adopted[plane] && clock.latest(sample.stamp)-clock.earliest(adopted[plane])>400*ms) {
+        if (adopted[plane] && clock.latest(sample.stamp)-clock.earliest(adopted[plane])>(local ? 250 : 400)*ms) {
             row["status"]="hold_expired";
             rows.push_back(row);
             continue;
         }
-        if (now()+5*ms>=cutoff || spent+reserve>budget) {
-            row["status"]=spent+reserve>budget ? "dpu_budget_exhausted" : "late_before_dpu";
+        const Ns reserved=local ? current.api : reserve;
+        if (now()+5*ms>=cutoff || spent+reserved>budget) {
+            row["status"]=spent+reserved>budget ? "dpu_budget_exhausted" : "late_before_dpu";
             rows.push_back(row);
             continue;
         }
         row["dpu_start_ns"]=rel(now());
-        const auto output=dpu.infer(5,sample.raw);
+        const auto output=dpu.infer(job.at("model").get<int>(),sample.raw);
         row["dpu_done_ns"]=rel(now());
         row["dpu_status"]=output.status;
         const auto run_us=output.run_end_us-output.run_start_us;
         spent+=int(run_us);
         row["dpu_run_us"]=run_us;
+        if (local) {
+            row["inferred_model"]=current.model;
+            row["previous_adoption_server_ns"]=adopted[plane];
+            row["api_reservation_exceeded"]=Ns(run_us)>current.api;
+        }
         if (output.status!=0 || now()>=cutoff) {
             row["status"]=output.status ? "inference_rejected" : "late_after_dpu";
             row["rejected_channels"]=output.rejected_channels;
@@ -761,6 +822,48 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
         f::Control physical;
         std::copy_n(output.output.begin(),physical.size(),physical.begin());
         const auto u=f::native_rpc_command(f::prepare_live_command(physical,calibration));
+        auto assess=[&](const Sample& s) {
+            const double t=std::max(0.,s.position[0]/1.6);
+            const auto ref=guides[plane].evaluate(t);
+            const double e=s.position[1]-ref.position[1];
+            const double de=s.velocity[1]-ref.velocity[1]*s.velocity[0]/1.6;
+            return std::array<double,3>{{t,e,e*de>0. ? std::abs(e+.12*de) : 0.}};
+        };
+        Json decision=nullptr;
+        std::vector<joint18::Candidate> plans;
+        joint18::Transition transition;
+        Json trial_window;
+        Ns planning_work=0;
+        if (local && evaluation!="fixed") {
+            const Ns began=now();
+            const auto state=assess(sample);
+            const auto control_next=agenda.next(next_slot);
+            auto next_r=control_next ? agenda.at(control_next).start : horizon/1000;
+            for (const auto& w:windows) {
+                if (w.at("vehicle")!=name || state[0]<w.at("from_s").get<double>() ||
+                    state[0]>=w.at("until_s").get<double>() || rel(began)-last_plan[plane]<w.value("cooldown_ms",800)*ms)
+                    continue;
+                if (next_r<rel(began)/1000+3000 || cutoff-began<5*ms) break;
+                const auto first=agenda.after(current.id);
+                if (!first) break;
+                const int model=w.at("model");
+                const Ns T_step=w.at("step_ms").get<Ns>()*1000;
+                const auto near=agenda.next(agenda.at(first).release);
+                plans=joint18::candidates(agenda,current,near,model,unit_cost(model,"api_us"),
+                    unit_cost(model,"service_us")+80,T_step,rel(began)/1000);
+                if (plans.empty()) break;
+                transition={first,sample.id,tag,rel(began)/1000,agenda.at(first).release};
+                for (const auto& c:plans) if (c.plan.why.empty())
+                    transition.expires=std::min(transition.expires,c.plan.expires);
+                trial_window=w;
+                decision={{"vehicle",name},{"prepared_ns",rel(began)},{"observed",sample.id},{"expected",tag},
+                    {"edited_job",first},{"expires_us",transition.expires},{"preview_m",state[2]},
+                    {"candidates",Json::array()},{"normal_release_ns",rel(release)}};
+                last_plan[plane]=rel(began);
+                break;
+            }
+            planning_work=now()-began;
+        }
         row["command_send_ns"]=rel(now());
         last_sent[plane]=tag;
         bool accepted=false, unknown=false;
@@ -778,7 +881,111 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
             pending[plane]=tag;
             // An immediate lightweight use of the existing snapshot RPC.
             // If it is too soon, the next matching input can resolve adoption.
-            if (read_sample(rpc,name,tag,sample)) reconcile(plane,sample);
+            if (read_sample(rpc,name,tag,sample)) {
+                reconcile(plane,sample);
+                if (local) cache(plane,sample);
+            }
+        }
+        if (!decision.is_null()) {
+            const Ns recheck_begin=now();
+            const auto next=agenda.next(next_slot);
+            auto next_r=next ? agenda.at(next).start : horizon/1000;
+            std::set<int> refreshed;
+            int reads=0;
+            const auto time_for_rpc=[&]{
+                return rel(now())/1000+3000<std::min(next_r,transition.expires);
+            };
+            auto refresh=[&](int owner,std::uint64_t expected) {
+                if (!expected || !time_for_rpc() || !refreshed.insert(owner).second) return;
+                rpc.set_timeout(2);
+                Sample after{};
+                ++reads;
+                if (read_sample(rpc,vehicles[owner],expected,after)) {
+                    reconcile(owner,after);
+                    cache(owner,after);
+                }
+                rpc.set_timeout(12);
+            };
+            if (!joint18::matches(matched_state[plane],tag,rel(now())/1000) && (accepted || unknown))
+                refresh(plane,tag);
+            const auto preview=assess(latest[plane]);
+            const bool risk=preview[2]>=trial_window.value("threshold_m",.08);
+            const bool need=evaluation=="mechanism" || risk;
+            std::string qualifier=transition.check(matched_state[plane],rel(now())/1000,need);
+            if (!(accepted || unknown)) qualifier="normal_submission_rejected";
+            decision["confirmed_ns"]=rel(now());
+            decision["matched_after"]=matched_state[plane].command;
+            decision["matching_sample_lower_us"]=matched_state[plane].sample;
+            decision["adopted_lower_us"]=matched_state[plane].adopted;
+            decision["recheck_preview_m"]=preview[2];
+            decision["qualification"]=qualifier;
+            const auto gains=trial_window.value("qualified",Json::object());
+            auto evidence_gain=[&](const joint18::Candidate& c) {
+                const auto it=gains.find(c.action);
+                if (it==gains.end() || it->size()!=c.plan.owners.size()) return -1.e6;
+                double total=0.;
+                for (int owner:c.plan.owners) {
+                    const auto value=it->find(vehicles[owner]);
+                    if (value==it->end() || value->at("gain_cm").get<double>()< -1.30 ||
+                        value->at("margin_delta_cm").get<double>()< -1.30 ||
+                        value->at("margin_cm").get<double>()<=0.) return -1.e6;
+                    total+=value->at("gain_cm").get<double>();
+                }
+                return total;
+            };
+            double best_gain=-1.e6;
+            if (evaluation=="online")
+                for (const auto& item:plans) if (item.plan.why.empty())
+                    best_gain=std::max(best_gain,evidence_gain(item));
+            std::stable_sort(plans.begin(),plans.end(),[&](const joint18::Candidate& a,const joint18::Candidate& b){
+                if (evaluation=="online") {
+                    const auto ga=evidence_gain(a),gb=evidence_gain(b);
+                    const bool close_a=ga>=best_gain-1.,close_b=gb>=best_gain-1.;
+                    if (close_a!=close_b) return close_a>close_b;
+                    return close_a ? a.plan.extra_api<b.plan.extra_api : ga>gb;
+                }
+                return (a.action==trial_window.value("prefer",std::string("T+c")))>
+                       (b.action==trial_window.value("prefer",std::string("T+c")));
+            });
+            bool installed=false;
+            std::set<int> touched;
+            for (const auto& item:plans) {
+                Json detail={{"action",item.action},{"affected",item.plan.owners},{"extra_api_us",item.plan.extra_api},
+                             {"patch",Json::array()}};
+                auto why=item.plan.why;
+                if (why.empty() && qualifier!="ready") why=qualifier;
+                if (why.empty() && installed) why="one_install_per_observation";
+                if (why.empty() && evaluation=="shadow") why="shadow";
+                if (why.empty() && evaluation=="online") {
+                    const double gain=evidence_gain(item);
+                    if (gain<=-1.e6) why="no_matched_flight_evidence";
+                    else if (!(gain>1. || (gain>=-1. && item.plan.extra_api<0))) why="gain_below_noise";
+                    else detail["gain_cm"]=gain;
+                }
+                if (why.empty()) {
+                    for (int owner:item.plan.owners) {
+                        touched.insert(owner);
+                        if (owner!=plane && !joint18::matches(matched_state[owner],last_sent[owner],rel(now())/1000))
+                            refresh(owner,last_sent[owner]);
+                    }
+                    why=agenda.commit(item.plan,matched_state,last_sent,rel(now())/1000,budget-spent);
+                    installed=why=="installed";
+                }
+                for (const auto& p:item.plan.patch) {
+                    const auto& j=p.second;
+                    detail["patch"].push_back({{"id",j.id},{"vehicle",vehicles[j.vehicle]},{"release_us",j.release},
+                        {"start_us",j.start},{"due_us",j.due},{"model",j.model},{"priority",j.priority}});
+                }
+                detail["decision"]=why;
+                decision["candidates"].push_back(detail);
+            }
+            decision["status"]=installed ? "installed" : "retained";
+            decision["state_reads"]=touched;
+            decision["extra_rpcs"]=reads;
+            decision["finished_ns"]=rel(now());
+            decision["prepare_work_ns"]=planning_work;
+            decision["check_elapsed_ns"]=now()-recheck_begin;
+            joint_decisions.push_back(decision);
         }
     }
     // There is no next release to carry the last receipt. Read those
@@ -803,7 +1010,7 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
     return {{"clock_consistent",consistent},{"clock_offset_ns",{clock.low,clock.high}},
             {"final_clock_offset_ns",final_clock},{"server_origin_ns",clock.server_cutoff(origin)},
             {"requests",rows},{"dpu",dpu.identity()},{"dpu_us",spent},{"order_probe",probe},
-            {"period_observation",observation}};
+            {"period_observation",observation},{"joint18_mode",evaluation},{"joint18_decisions",joint_decisions}};
 }
 Json model_goldens(const std::string& directory) {
     psdpu::LocalDpu dpu(study_pool);
@@ -871,28 +1078,30 @@ int main(int argc,char** argv) {
             return 0;
         }
         const bool model_study=argc==5 && std::string(argv[4])=="--whole-model-study";
-        require(argc==4 || model_study,"ps_central_admission HOST PORT SPEC [--whole-model-study]");
+        const bool joint18_mode=argc==5 && std::string(argv[4])=="--joint18";
+        require(argc==4 || model_study || joint18_mode,"ps_central_admission HOST PORT SPEC [--whole-model-study|--joint18]");
         std::ifstream input(argv[3]);
         Json spec; input >> spec;
         const int port=std::stoi(argv[2]);
         require(port>1023 && port<=65535 && port!=41451,"use a dedicated Blocks endpoint");
         rpc::client rpc(argv[1],static_cast<std::uint16_t>(port));
         rpc.set_timeout(50);
-        psdpu::LocalDpu dpu(model_study ? study_pool : standard_pool);
+        psdpu::LocalDpu dpu(joint18_mode ? "" : model_study ? study_pool : standard_pool);
         require(dpu.identity().at("wire_tag_hex")=="9253dd1fc87f8d7f","wrong resident model release");
         std::cout << "{\"ready\":true}" << std::endl;
         std::string go;
         require(bool(std::getline(std::cin,go)) && (go=="GO" || go.compare(0,3,"GO ")==0),
                 "missing GO from simulator driver");
         if (go.compare(0,9,"GO ROUTE ")==0) {
-            std::cout<<run_full_route(rpc,Json::parse(go.substr(9)),spec,dpu).dump()<<std::endl;
+            std::cout<<run_full_route(rpc,Json::parse(go.substr(9)),spec,dpu,joint18_mode).dump()<<std::endl;
             return 0;
         }
         if (go.compare(0,9,"GO BURST ")==0)
             spec["fleet_burst"]=Json::parse(go.substr(9));
-        else if (go.compare(0,9,"GO STUDY ")==0)
+        else if (go.compare(0,9,"GO STUDY ")==0) {
             spec["single_study"]=Json::parse(go.substr(9));
-        else if (go.size()>3) spec["timing_intervention"]=Json::parse(go.substr(3));
+            require(joint18_mode || !spec["single_study"].count("stage_upgrade"),"stage upgrade requires all-model runtime");
+        } else if (go.size()>3) spec["timing_intervention"]=Json::parse(go.substr(3));
         std::cout << run(rpc,spec,dpu).dump() << std::endl;
         return 0;
     } catch (const std::exception& error) {
