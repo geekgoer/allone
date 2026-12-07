@@ -121,6 +121,8 @@ def trial(args, client, phase, displaced, arm, name, prepared=None):
             cfg['target_model']=prepared['target_model']
         if 'bend_period_ms' in prepared:
             cfg['bend_period_ms']=prepared['bend_period_ms']
+        if 'window_model' in prepared:
+            cfg['window_model']=prepared['window_model']
     else:
         layout=route(args.direction)
         pos,vel,gate,angle=scene(layout,phase,args.direction,displaced)

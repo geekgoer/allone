@@ -30,8 +30,9 @@ def write_specs(output, joint, timing=False):
 
 
 def remote(args, spec):
+    extra = ['--whole-model-study'] if getattr(args,'whole_model_study',False) else []
     board = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', args.board,
-             shlex.join(['exec', args.binary, args.sim_host, str(args.port), spec])]
+             shlex.join(['exec', args.binary, args.sim_host, str(args.port), spec,*extra])]
     return ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
             args.jump, shlex.join(board)] if args.jump else board
 

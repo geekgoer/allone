@@ -141,7 +141,7 @@ def score(raw,plan,lane,rate):
                  [dict(release_ms=r['release_ns']//MS,model=r['model']) for r in rows]==expected[:len(rows)] and
                  all(r['tag']==i+1 and r['vehicle']=='Drone1' and r['release_ns']%MS==0
                      and r.get('actual_release_ns',-1)>=r['release_ns']
-                     and ('dpu_done_ns' not in r or r.get('inferred_model')==5)
+                     and ('dpu_done_ns' not in r or r.get('inferred_model')==expected[i]['model'])
                      and (r.get('command_send_ns',float('inf'))>=r['release_ns']+LIMITS['send_floor']*MS)
                      and (r['status']!='adopted' or (
                          r['sample_adopted_id']==i and r['adoption_upper_ns']<=r['cutoff_ns']

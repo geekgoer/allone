@@ -9,6 +9,7 @@
 #include <chrono>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -23,6 +24,8 @@ constexpr Ns period=180*ms, max_hold=240*ms, freshness=36*ms;
 constexpr Ns study_send_delay=20*ms, study_task_window=45*ms;
 constexpr Ns rate_begin=2460, rate_end=5460, rate_last_release=6360;
 constexpr std::size_t change_index=6;
+const char* const standard_pool="main18_plain_mlp_h2_w128_seed0,main18_plain_mlp_h4_w1024_seed0";
+const char* const study_pool="main18_plain_mlp_h2_w128_seed0,main18_plain_mlp_h4_w1024_seed0,main18_plain_mlp_h4_w512_seed0";
 
 Ns now() { return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count(); }
 void until(Ns time) { std::this_thread::sleep_until(Clock::time_point(std::chrono::nanoseconds(time))); }
@@ -315,12 +318,17 @@ std::vector<Ns> study_releases(const Json& config) {
 Json study_jobs(const Json& config) {
     const auto model=config.at("model").get<int>();
     const auto target=config.value("target_model",model);
+    const auto window_model=config.value("window_model",model);
+    require(!config.count("window_model") || (config.value("bend_period_ms",0)==100 &&
+            (window_model==5 || window_model==13 || window_model==11)), "invalid whole-turn model contrast");
     require(!config.count("target_model") || (config.at("anchor_ms")==3960 &&
             config.at("period_ms")==180 && model==5 && (target==5 || target==11) &&
             !config.count("insert_ms")), "invalid single model contrast");
     Json jobs=Json::array();
-    for (const auto t:study_releases(config))
-        jobs.push_back({{"release_ms",t},{"model",t==3780 ? target : model}});
+    for (const auto t:study_releases(config)) {
+        const int selected=rate_begin<=t && t<rate_end ? window_model : model;
+        jobs.push_back({{"release_ms",t},{"model",config.count("target_model") && t==3780 ? target : selected}});
+    }
     return jobs;
 }
 
@@ -471,6 +479,12 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
         row["dpu_done_ns"]=relative(dpu_done);
         row["dpu_reported_us"]=output.end_us-output.start_us;
         if (study || burst) row["dpu_run_us"]=output.run_end_us-output.run_start_us;
+        if (whole_bend && study_config.count("window_model")) {
+            row["dpu_switched"]=output.switched;
+            if (output.run_start_us>=output.dispatch_us)
+                row["dpu_dispatch_to_run_us"]=output.run_start_us-output.dispatch_us;
+            row["dpu_call_us"]=output.end_us-output.start_us;
+        }
         if (burst) spent_us+=int(output.run_end_us-output.run_start_us);
         row["dpu_status"]=output.status;
         if (delayed_slot)
@@ -791,16 +805,52 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
             {"requests",rows},{"dpu",dpu.identity()},{"dpu_us",spent},{"order_probe",probe},
             {"period_observation",observation}};
 }
+Json model_goldens(const std::string& directory) {
+    psdpu::LocalDpu dpu(study_pool);
+    const auto identity=dpu.identity();
+    require(identity.at("wire_tag_hex")=="9253dd1fc87f8d7f","wrong resident model release");
+    Json result=Json::array();
+    for (const auto& model:identity.at("models")) {
+        const auto name=model.at("model").get<std::string>();
+        const int id=model.at("id").get<int>();
+        std::ifstream file(directory+"/"+name+".txt");
+        require(bool(file),"golden file unavailable");
+        std::string line;
+        Json rows=Json::array();
+        while (std::getline(file,line)) {
+            std::istringstream values(line);
+            std::array<double,245> v;
+            for (auto& x:v) require(bool(values>>x) && std::isfinite(x),"bad golden vector");
+            std::string extra;
+            require(!(values>>extra),"unexpected golden columns");
+            psdpu::Input raw;
+            std::copy_n(v.begin(),raw.size(),raw.begin());
+            const auto r=dpu.infer(id,raw);
+            Json expected=Json::array();
+            for (std::size_t i=0;i<r.output.size();++i) expected.push_back(v[raw.size()+i]);
+            rows.push_back({{"reference",expected},{"actual",r.output},{"status",r.status}});
+        }
+        require(rows.size()==32,"expected 32 golden vectors");
+        result.push_back({{"identity",model},{"rows",rows}});
+    }
+    return {{"wire_tag_hex",identity.at("wire_tag_hex")},{"models",result}};
+}
 } // namespace
 
 int main(int argc,char** argv) {
     try {
-        if (argc==2 && std::string(argv[1])=="--whole-bend-calendars") {
+        if (argc==3 && std::string(argv[1])=="--whole-model-goldens") {
+            std::cout<<model_goldens(argv[2]).dump()<<'\n';
+            return 0;
+        }
+        const bool model_tables=argc==2 && std::string(argv[1])=="--whole-model-calendars";
+        if (model_tables || (argc==2 && std::string(argv[1])=="--whole-bend-calendars")) {
             Json cfg={{"anchor_ms",3960},{"period_ms",180},{"model",5}};
             Json tables;
-            for (const auto rate:{200,100,50}) {
-                cfg["bend_period_ms"]=rate;
-                tables[std::to_string(rate)]=study_jobs(cfg);
+            for (const auto arm:model_tables ? std::array<int,3>{{5,13,11}} : std::array<int,3>{{200,100,50}}) {
+                cfg["bend_period_ms"]=model_tables ? 100 : arm;
+                if (model_tables) cfg["window_model"]=arm;
+                tables[std::to_string(arm)]=study_jobs(cfg);
             }
             std::cout << Json{{"calendars",tables},{"limits_ms",{{"send_floor",study_send_delay/ms},
                 {"task",study_task_window/ms},{"freshness",freshness/ms},{"hold",max_hold/ms}}}}.dump() << '\n';
@@ -820,14 +870,15 @@ int main(int argc,char** argv) {
             std::cout << Json{{"baseline",baseline},{"insert",study_releases(cfg)},{"model",5}}.dump() << '\n';
             return 0;
         }
-        require(argc==4,"ps_central_admission HOST PORT SPEC");
+        const bool model_study=argc==5 && std::string(argv[4])=="--whole-model-study";
+        require(argc==4 || model_study,"ps_central_admission HOST PORT SPEC [--whole-model-study]");
         std::ifstream input(argv[3]);
         Json spec; input >> spec;
         const int port=std::stoi(argv[2]);
         require(port>1023 && port<=65535 && port!=41451,"use a dedicated Blocks endpoint");
         rpc::client rpc(argv[1],static_cast<std::uint16_t>(port));
         rpc.set_timeout(50);
-        psdpu::LocalDpu dpu("main18_plain_mlp_h2_w128_seed0,main18_plain_mlp_h4_w1024_seed0");
+        psdpu::LocalDpu dpu(model_study ? study_pool : standard_pool);
         require(dpu.identity().at("wire_tag_hex")=="9253dd1fc87f8d7f","wrong resident model release");
         std::cout << "{\"ready\":true}" << std::endl;
         std::string go;
