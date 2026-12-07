@@ -14,6 +14,12 @@
 #include <stdexcept>
 #include <thread>
 #include <vector>
+#ifdef FALCON_DUEL
+#include <atomic>
+#include <dnndk/dnndk.h>
+#include <future>
+#include "pool237_config.h"
+#endif
 
 namespace {
 using Json = nlohmann::json;
@@ -94,6 +100,10 @@ bool read_sample(rpc::client& rpc, const std::string& vehicle, std::uint64_t exp
     for (std::size_t i=0;i<4;++i) sample.quaternion[i]=packet.at("quaternion").at(i).get<double>();
     return true;
 }
+
+#ifdef FALCON_DUEL
+#include "joint_duel.hpp"
+#endif
 
 // Decide with the two owners of the common reservation. The planner has
 // neither a fleet snapshot nor a dependency on aircraft outside that time.
@@ -354,7 +364,7 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
     require(!study || (!adaptive && !joint && !timing),"single study cannot change the fleet plan");
     const auto study_config=study ? spec.at("single_study") : Json(nullptr);
     const Ns anchor=study ? study_config.value("anchor_ms",0)*ms : 0;
-    const auto jobs=study ? study_jobs(study_config) : Json(nullptr);
+    auto jobs=study ? study_jobs(study_config) : Json(nullptr);
     const bool single_insert=study && study_config.count("insert_ms");
     const bool model_contrast=study && study_config.count("target_model");
     const bool whole_bend=study && study_config.count("bend_period_ms");
@@ -411,7 +421,11 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
     std::array<Ns,3> last_adoption{};
     Json decisions=Json::array(), requests=Json::array();
     auto relative=[&](Ns t){return t-origin;};
-    const auto route=burst ? f::Trajectory::from_layout(fleet.at("layout")) : f::Trajectory{};
+    const auto switchback=study ? study_config.value("state_switchback",Json(nullptr)) : Json(nullptr);
+    require(switchback.is_null() || (whole_bend && study_config.count("stage_upgrade")), "invalid state switchback");
+    bool switched_back=false;
+    const auto route=burst ? f::Trajectory::from_layout(fleet.at("layout")) :
+        switchback.is_null() ? f::Trajectory{} : f::Trajectory::from_layout(study_config.at("layout"));
     int spent_us=0;
     for (std::size_t index=0;index<schedule.size();++index) {
         if (burst && index==3) {
@@ -564,6 +578,39 @@ Json run(rpc::client& rpc, const Json& spec, psdpu::LocalDpu& dpu) {
         row["receipt_ns"]=relative(now());
         row["status"]="adopted";
         requests.push_back(row);
+        if (!switchback.is_null() && !switched_back && cell.model==9 && index+1<schedule.size()) {
+            const auto next_ms=relative(schedule[index+1].release)/ms;
+            if (next_ms<switchback.at("earliest_ms").get<Ns>() || next_ms>=switchback.at("default_ms").get<Ns>())
+                continue;
+            const auto at=now();
+            const double progress=receipt.position[0]/1.6;
+            const auto ref=route.evaluate(progress);
+            const double to_apex=switchback.at("reversal_s").get<double>()-progress;
+            const double direction=switchback.at("direction").get<double>();
+            const double vy=receipt.velocity[1]*direction;
+            const bool match=receipt.id==id && version==id && clock.latest(receipt.stamp)<=at &&
+                at-clock.earliest(receipt.stamp)<=freshness;
+            const bool room=at+ms<schedule[index+1].release &&
+                schedule[index+1].release+study_send_delay+6*ms<=clock.earliest(receipt.adopted)+max_hold;
+            const bool trigger=to_apex>=0. && to_apex<=switchback.at("lookahead_s").get<double>() &&
+                vy>=switchback.at("vy_min").get<double>();
+            std::string outcome= !match ? "missing_matching_state" : !room ? "no_time" :
+                !trigger ? "keep_until_next_check" : "installed";
+            if (outcome=="installed") {
+                for (auto j=index+1;j<schedule.size() && schedule[j].model==9;++j) {
+                    schedule[j].model=5;
+                    jobs[j]["model"]=5;
+                }
+                switched_back=true;
+            }
+            decisions.push_back({{"kind","switchback"},{"outcome",outcome},{"observed",receipt.id},
+                {"last_adopted",version},{"sample_age_upper_ns",at-clock.earliest(receipt.stamp)},
+                {"sample_server_ns",receipt.stamp},{"known_ns",relative(at)},
+                {"finished_ns",relative(now())},
+                {"future_release_ms",next_ms},{"x_m",receipt.position[0]},
+                {"ey_m",receipt.position[1]-ref.position[1]},{"vy_mps",vy},{"reference_vy_mps",ref.velocity[1]*direction},
+                {"distance_remaining_m",to_apex*1.6}});
+        }
     }
     if (whole_bend) until(origin+rate_last_release*ms+study_task_window);
     else if (study || burst) until(origin+anchor+1440*ms);
@@ -649,6 +696,7 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
     joint18::Calendar agenda(booked);
     require(!local || agenda.remaining()<=budget,"joint base exceeds device budget");
     Json joint_decisions=Json::array();
+    std::set<std::string> completed_actions;
     std::array<joint18::State,3> matched_state{};
     std::array<Sample,3> latest{};
     std::array<Ns,3> last_plan{{-horizon,-horizon,-horizon}};
@@ -843,6 +891,8 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
                 if (w.at("vehicle")!=name || state[0]<w.at("from_s").get<double>() ||
                     state[0]>=w.at("until_s").get<double>() || rel(began)-last_plan[plane]<w.value("cooldown_ms",800)*ms)
                     continue;
+                const auto action=w.value("action_id",std::string{});
+                if (!action.empty() && completed_actions.count(action)) continue;
                 if (next_r<rel(began)/1000+3000 || cutoff-began<5*ms) break;
                 const auto first=agenda.after(current.id);
                 if (!first) break;
@@ -909,7 +959,14 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
             if (!joint18::matches(matched_state[plane],tag,rel(now())/1000) && (accepted || unknown))
                 refresh(plane,tag);
             const auto preview=assess(latest[plane]);
-            const bool risk=preview[2]>=trial_window.value("threshold_m",.08);
+            bool risk=preview[2]>=trial_window.value("threshold_m",.08);
+            if (trial_window.count("switchback")) {
+                const auto& cut=trial_window.at("switchback");
+                const auto left=cut.at("reversal_s").get<double>()-preview[0];
+                const auto vy=latest[plane].velocity[1]*cut.at("direction").get<double>();
+                risk=left>=0. && left<=cut.at("lookahead_s").get<double>() && vy>=cut.at("vy_min").get<double>();
+                decision["switchback"]={{"progress_s",preview[0]},{"vy_mps",vy},{"remaining_m",1.6*left}};
+            }
             const bool need=evaluation=="mechanism" || risk;
             std::string qualifier=transition.check(matched_state[plane],rel(now())/1000,need);
             if (!(accepted || unknown)) qualifier="normal_submission_rejected";
@@ -970,6 +1027,8 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
                     }
                     why=agenda.commit(item.plan,matched_state,last_sent,rel(now())/1000,budget-spent);
                     installed=why=="installed";
+                    if (installed && trial_window.count("action_id"))
+                        completed_actions.insert(trial_window.at("action_id").get<std::string>());
                 }
                 for (const auto& p:item.plan.patch) {
                     const auto& j=p.second;
@@ -1092,6 +1151,13 @@ int main(int argc,char** argv) {
         std::string go;
         require(bool(std::getline(std::cin,go)) && (go=="GO" || go.compare(0,3,"GO ")==0),
                 "missing GO from simulator driver");
+#ifdef FALCON_DUEL
+        if (go.compare(0,8,"GO DUEL ")==0) {
+            require(joint18_mode,"duel requires release001 all-model runtime");
+            std::cout<<run_duel(rpc,argv[1],port,Json::parse(go.substr(8)),spec,dpu).dump()<<std::endl;
+            return 0;
+        }
+#endif
         if (go.compare(0,9,"GO ROUTE ")==0) {
             std::cout<<run_full_route(rpc,Json::parse(go.substr(9)),spec,dpu,joint18_mode).dump()<<std::endl;
             return 0;

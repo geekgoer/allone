@@ -125,6 +125,12 @@ def trial(args, client, phase, displaced, arm, name, prepared=None):
             cfg['window_model']=prepared['window_model']
         if 'stage_upgrade' in prepared:
             cfg['stage_upgrade']=prepared['stage_upgrade']
+        if 'state_switchback' in prepared:
+            cfg['state_switchback']=prepared['state_switchback']
+        if 'initial_delta' in prepared:
+            dy,dvy=prepared['initial_delta']
+            pos=[pos[0],pos[1]+dy,pos[2]]
+            vel=[vel[0],vel[1]+dvy,vel[2]]
     else:
         layout=route(args.direction)
         pos,vel,gate,angle=scene(layout,phase,args.direction,displaced)

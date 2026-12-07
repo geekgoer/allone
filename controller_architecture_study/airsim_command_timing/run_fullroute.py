@@ -142,6 +142,8 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
                 raise RuntimeError('board exited before READY')
             client.reset()
             client.simPause(False)
+            if joint18 is not None:
+                client.simSetWind(airsim.Vector3r(0.,0.,0.))
             for name in VEHICLES:
                 client.enableApiControl(True,vehicle_name=name)
                 if not client.armDisarm(True,vehicle_name=name):
@@ -162,8 +164,14 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
                 client.simPause(True)
                 for i,name in enumerate(VEHICLES):
                     initial=airsim.KinematicsState()
-                    initial.position=airsim.Vector3r(*(float(x) for x in reference(case['layouts'][i],0)))
-                    initial.linear_velocity=airsim.Vector3r(*(float(x) for x in reference(case['layouts'][i],0,1)))
+                    pos=reference(case['layouts'][i],0)
+                    vel=reference(case['layouts'][i],0,1)
+                    if 'initial_offsets' in case:
+                        dy,dvy=case['initial_offsets'][i]
+                        pos[1]+=dy
+                        vel[1]+=dvy
+                    initial.position=airsim.Vector3r(*(float(x) for x in pos))
+                    initial.linear_velocity=airsim.Vector3r(*(float(x) for x in vel))
                     client.simSetKinematics(initial,True,vehicle_name=name)
                 if joint18 is not None:
                     for name in VEHICLES:
