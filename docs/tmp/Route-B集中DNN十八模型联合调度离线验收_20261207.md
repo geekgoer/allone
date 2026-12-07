@@ -212,3 +212,55 @@ $bootstrap | & $ml - pytest -q tests/test_joint18_replay.py tests/test_turn_mode
 ```
 
 现有四组共 19 个测试通过。第二次从原件生成同一模型清单、逐条件预测和 103 个候选决定，两份 JSON 引用的 48 个不同原件哈希匹配。验收先核对 18 档与阶段分组，再对比场次分母、回放动作和原件 SHA。性能字段 `host_*`、`local_check_ns`、`full_check_ns` 会随机器与负载变化。重新运行时应按内容逐条比较决策，图的环境变化则按数据核对。
+
+## 10. 独立验收与下一步
+
+2026-12-07 对 `8cdbd15` 做离线验收。核对 48 个原件和产物清单哈希，从已保存的教师与预测数组重算 18 个模型在六类状态、两组飞行中的标准化 MSE。三场历史 B 组重放的决定与原报告一致。独立把每个改动替回原预约表，检查串行重叠、发布、期限、新鲜度、同机顺序和保持间隔，得到 90 个通过、13 个拒绝。原四组 19 项测试通过。48 项哈希覆盖本批指定文件，复算沿用存档的预测值。
+
+### 模型表现和实际触发错开了
+
+入弯且偏差增大的开发组里，模型 9 在 22/22 条上的 FP32 标准化四输出均方误差低于 5，留出组为 24/24。留出组平均误差从 0.02045 降至 0.00276，降幅约 86.5%。同一路线三次留出飞行中的相邻状态可能相关。出弯且偏差增大时，留出均值从 0.03216 降至 0.02400。下一轮用相同 RAW237 和教师标签核对部署 INT8 的两类状态，同时比较更便宜模型全程固定的表现。
+
+按三场日志逐次读取就绪事件，入弯且偏差增大的 74 个观测，120 ms 外推横偏最大为 7.803 cm，低于 8 cm 触发线。85 次候选生成时刻中 74 次来自平稳段，11 次风险提示全在出弯。单独换模 8 次，改期加换模 8 次，来自同样的 8 个出弯时刻，都选了 9。所有原表任务均用 5。两次名义换序中，`pair_04_b` 的 6.215866 s 候选沿用原先后顺序和预约，统计真正的改动应去掉这个空操作。报告中的 103 是生成数。
+
+### 把提交复查单独测出来
+
+49 个因缺少物理收益表而停止的候选来自 33 个不同观测，全部只涉及目标机。为隔离检查，把这 49 案的收益条件临时视为通过，在内存中给 `fullroute_replay` 传入仅供测试的目标机收益 2 cm、净空变化 0 的占位记录，保持其余规则。49 案全到达 `stale_at_commit`。这些占位值只用于测试分支，未写入动作表。下面的等价时序核对直接读取原件，无须假设任何飞行收益。
+
+从输入就绪到该机发出当前命令只有 104.732–108.511 微秒。到就绪后 3 ms，49 案都没有下一份采样。按候选计，30 案还没确认新命令，19 案已经确认但最新采样来自旧命令。两者都无法满足“采样版本、确认版本、已发版本三者相同，且确认版本和规划开始时一致”。3 ms 是回放设定的复核点。日志中的状态可见性取决于记录了哪些事件，现场有独立采样通道时需要重测。
+
+例子取 [pair_04_b](../../controller_architecture_study/results/central_online_20261203_001/equal_calls/pair_04_b/result.json) 的 Drone1。第 97 条输入在 5645.951 ms 就绪，采样对应命令 94。5646.056 ms 发出 97，5647.698 ms 已确认 97，5648.951 ms 复查时输入仍对应 94。这条命令推进了正常控制，原型却因此丢掉了为下一条任务生成的计划。按新旧发布较早者计算，49 案里从观测到首个受影响发布最短仍约 96 ms。若只等历史回执并给提交留 3 ms，只有 19 案能及时获得回执，另 30 案过晚。
+
+下段在工程根目录用第 9 节的 AirSim Python 运行。它按原 PS 可见事件直接核对同机的发令、确认和下一份输入。
+
+```python
+from collections import Counter
+from pathlib import Path
+from controller_architecture_study.airsim_command_timing.run_fullroute import read
+
+root = Path("controller_architecture_study/results/central_joint18_offline_20261207_001")
+counts, gaps = Counter(), {}
+for flight in read(root / "joint_replay.json")["fullroute"]:
+    requests = read(Path(flight["path"]) / "result.json")["requests"]
+    for event in flight["opportunities"]:
+        for c in event["candidates"]:
+            if c["decision"] != "physical_effect_unverified":
+                continue
+            assert c["owners"] == [event["target"]]
+            rows = [r for r in requests if r["vehicle"] == event["target"]]
+            row, = [r for r in rows if r["ready_ns"] // 1000 == event["at_us"]]
+            at = row["ready_ns"]
+            commit = at + 3_000_000
+            assert row["sample_adopted_id"] != row["tag"]
+            assert at < row["command_send_ns"] <= commit
+            assert not any(at < r["ready_ns"] <= commit for r in rows)
+            gaps[flight["path"], at] = (row["command_send_ns"] - at) / 1000
+            counts["confirmed" if row["receipt_ns"] <= commit else "pending"] += 1
+print(counts, len(gaps), min(gaps.values()), max(gaps.values()))
+```
+
+### 第二批先交什么
+
+1. **先修决策时点。** 以第 97 条为例，提前计算未来任务的备选预约，当前命令正常下发。尽早获取 97 的采用凭据及与之匹配的新状态，再验证风险、剩余时间、受影响任务及资源版本。符合预期的版本推进要重新核对，新状态与预期不符就丢弃。记录取样与回执成本，不能直接拿 94 的状态放行。旧日志缺少中间采样时标为未知。先在有明确事件时戳的离线用例上验证正反两条路径，再进入 PS 测量。
+2. **并行核对动作何时有用。** 用开发组比较按名义弯段提前预备与当前偏差触发，留出验证以新路线或独立试次为准。保留原 8 cm 规则作对照。检验部署模型在入、出弯的输出；若 9 在各阶段普遍更优，把全程固定 9 加进静态搜索，并按同一设备预算匹配周期。查表键至少能区分偏差变化方向、动作持续范围、受影响同伴和顺序，否则不同场景可能复用错误的效果。
+3. **再检验局部机制。** 90 案时序通过，其中涉及多机的 38 案全部遇到匹配状态缺失。47% 是按候选累计的状态项减少量。要分别记录同一时刻合并读取后的实际访问数、多个资源和版本下的漏检、决策与安装用时、真正装上及被采用的次数。已有模型 11 双段设备对照保留为独立证据。本批全航程回放还没有把段间让行接入候选。
