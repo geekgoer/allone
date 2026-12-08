@@ -804,6 +804,9 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
                 auto finish=std::move(retained[selected].finalize);
                 retained[selected].finalize={};
                 finish(ordinary,action);
+                // A preceding install can advance the first ordinary job.
+                const auto next=agenda.next(next_slot);
+                if (next) ordinary=std::min(ordinary,agenda.at(next).start);
             } else if (wake<ordinary) {
                 // This is the executor's idle wait before the next release.
                 // No command-send call waits for adoption.

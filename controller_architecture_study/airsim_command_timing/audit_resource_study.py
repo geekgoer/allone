@@ -19,7 +19,8 @@ def hashes(out, phases):
             if p.is_file():
                 raw[p.relative_to(out).as_posix()]=hashlib.sha256(p.read_bytes()).hexdigest()
     for name in ('arm_resources/SHA256SUMS.txt','board_resources_binary.txt','board_binary_verify.log',
-                 'build_command.txt','build_console.log','blocks_dll.sha256.txt','flight_terminal.log','flight_stderr.log'):
+                 'build_command.txt','build_console.log','blocks_dll.sha256.txt','flight_terminal.log','flight_stderr.log',
+                 'phase_scan.json','order_replay.json'):
         if (out/name).is_file():
             raw[name]=hashlib.sha256((out/name).read_bytes()).hexdigest()
     (out/'evidence_sha256.json').write_text(json.dumps(raw,indent=2)+'\n',encoding='utf-8')
@@ -85,7 +86,7 @@ def order_audit(out):
     (out/'order_replay.json').write_text(json.dumps(summary,indent=2)+'\n',encoding='utf-8')
 
 
-def figures(recheck, experiments):
+def figures(recheck, experiments, destination):
     import matplotlib.pyplot as plt
     from matplotlib.font_manager import FontProperties
 
@@ -101,16 +102,20 @@ def figures(recheck, experiments):
     def save(fig,filename):
         for suffix in ('png','svg'):
             fig.savefig(experiments/f'{filename}.{suffix}',dpi=180,facecolor='white')
+        if destination is not None:
+            (destination/f'{filename}.png').write_bytes((experiments/f'{filename}.png').read_bytes())
         plt.close(fig)
 
     fig,axes=plt.subplots(1,2,figsize=(11,4.6),layout='constrained',sharey=True)
     summary=read(recheck/'recheck_summary.json')['records']
     for ax,method in zip(axes,('immediate','delayed')):
         marks=defaultdict(list)
+        index=0
         for name,trial in summary.items():
             if not name.endswith(method):
                 continue
             for d in trial.get('decisions',[]):
+                index+=1
                 release=d['normal_release_ns']
                 tag=d['expected']
                 used=next((a for a in trial['all_adoptions'].values() if a['tag']==tag),{})
@@ -118,7 +123,7 @@ def figures(recheck, experiments):
                               ('first',d['first_review_ns']),('end',d['finished_ns']),
                               ('receipt',used.get('board_confirmed_ns'))):
                     if t is not None:
-                        marks[key].append(((t-release)/1e6,len(marks[key])))
+                        marks[key].append(((t-release)/1e6,index))
         for key,ch,en,color,marker in (
                 ('return','命令接收返回','Command accepted','#555555','v'),
                 ('adopted','飞控采用（校时上界）','Actual adoption, upper bound','#0072b2','o'),
@@ -132,7 +137,8 @@ def figures(recheck, experiments):
                title=label('立即再读' if method=='immediate' else '延后再读',method),xlim=(0,195))
     axes[0].set_ylabel(label('影子候选编号','Shadow-candidate number'))
     if axes[0].collections:
-        axes[0].legend(loc='upper right',fontsize=8)
+        handles,names=axes[0].get_legend_handles_labels()
+        fig.legend(handles,names,loc='outside upper center',ncols=5,fontsize=8)
     save(fig,'01_receipt')
 
     pipeline=read(experiments/'pipeline_summary.json')['records']
@@ -156,12 +162,13 @@ def figures(recheck, experiments):
         ax.set(yticks=[0,1,2],yticklabels=['Drone1','Drone2','Drone3'],
                xlabel=label('距选中任务发布（ms）','Time from selected release (ms)'),
                title=label('真实等待最长的任务','Selected by maximum measured busy wait')+f'  {name} / #{tag} / {wait:.0f} µs')
-        ax.legend(ncols=5,loc='upper center',fontsize=8)
+        handles,names=ax.get_legend_handles_labels()
+        fig.legend(handles,names,ncols=5,loc='outside upper center',fontsize=8)
         save(fig,'02_pipeline')
 
     fig,axes=plt.subplots(1,3,figsize=(11,4),layout='constrained',sharex=True,sharey=True)
     segments=read(experiments/'segments_summary.json')['records']
-    styles=((9,180,'#0072b2','o'),(9,100,'#0072b2','s'),(15,180,'#d55e00','o'),(15,100,'#d55e00','s'))
+    styles=((9,180,'#0072b2','o'),(9,100,'#0072b2','s'),(15,180,'#d55e00','^'),(15,100,'#d55e00','D'))
     for ax,kind,ch in zip(axes,('straight','mild','hard'),('直段','普通弯','困难弯')):
         for model,period,color,marker in styles:
             for status in (True,False):
@@ -184,17 +191,29 @@ if __name__=='__main__':
     p.add_argument('recheck',type=Path)
     p.add_argument('experiments',type=Path)
     p.add_argument('--figures-only',action='store_true')
+    p.add_argument('--figure-output',type=Path)
+    p.add_argument('--verify-only',action='store_true')
     p.add_argument('--scan-from',type=Path)
     args=p.parse_args()
     if args.scan_from:
         scan_phases(args.scan_from,args.experiments)
-    if args.figures_only:
-        figures(args.recheck,args.experiments)
+    if args.verify_only:
+        for out in (args.recheck,args.experiments):
+            manifest=read(out/'evidence_sha256.json')
+            bad=[file for file,h in manifest.items() if hashlib.sha256((out/file).read_bytes()).hexdigest()!=h]
+            if bad:
+                p.error(f'{out}: evidence changed: {bad}')
+            print(f'{out}: {len(manifest)} hashes verified')
+    elif args.figures_only:
+        if args.figure_output is not None:
+            args.figure_output.mkdir(parents=True,exist_ok=True)
+        figures(args.recheck,args.experiments,args.figure_output)
     else:
         from .run_resource_study import rescore
 
-        for folder,phases in ((args.recheck,('recheck',)),(args.experiments,('pipeline','segments'))):
+        order_audit(args.experiments)
+        stages=('pipeline','segments')+ (('window',) if (args.experiments/'window_freeze.json').is_file() else ())
+        for folder,phases in ((args.recheck,('recheck',)),(args.experiments,stages)):
             for phase in phases:
                 rescore(folder,phase)
             hashes(folder,phases)
-        order_audit(args.experiments)

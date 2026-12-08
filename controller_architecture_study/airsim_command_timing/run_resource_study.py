@@ -5,9 +5,9 @@ from copy import deepcopy
 from pathlib import Path
 from statistics import median
 
-from .fullroute_plan import SPEED, VEHICLES, calendar, write_json
+from .fullroute_plan import SPEED, VEHICLES, calendar, gates, write_json
 from .joint18_catalog import RESULTS
-from .run_exit_period import aligned_state, difference
+from .run_exit_period import aligned_state, difference, next_gate_time
 from .run_fullroute import fly, read, track_metrics
 from .run_joint18_stage import summarize as score_install
 from .run_single_period_contrast import STATE_LIMITS, digest
@@ -41,6 +41,40 @@ def freeze(out, phase):
                         j['model']=11
                 plan['order'].append(dict(id=f'{block:02d}_{name}',jobs=jobs,method=name))
         plan['nominal_phases_ms']=phases
+    elif phase=='window':
+        original=out/'segments_freeze.json'
+        measured=out/'segments_summary.json'
+        former=read(original)
+        observations=read(measured)
+        assert len(observations['records'])==12
+        hits={t:[r for r in observations['contrasts'] if r['start_s']==t and
+              r['before']==[9,180] and r['after']==[9,100] and r['gain_cm']>=1 and r['after_margin_cm']>0
+              and r['margin_delta_cm']>=-1.30 and all(
+                  v['actual_ontime']==v['planned'] and v['clock'] and not v['metrics']['Drone1']['contacts']
+                  for v in (observations['records'][f'{r["block"]:02d}_m9_t{period}'] for period in (180,100)))]
+              for t in (8.,17.)}
+        t=max(hits,key=lambda v:len(hits[v]))
+        if len(hits[t])<2:
+            raise RuntimeError('No hard bend had two measured tracking and margin gains for model 9 / 100 ms')
+        # Equal prefix through the final original release before entering the bend.
+        anchor=int(t*1000)//180*180
+        restore=int((t+3)*1000)//180*180
+        baseline=[dict(j,model=9) for j in calendar(former['case'],[180])]
+        common=[r for r in baseline if r['release_ms']<=anchor or r['release_ms']>=restore]
+        changes=[dict(vehicle='Drone1',release_ms=u,period_ms=100,model=9,priority=0,
+                      segment=next(r['segment'] for r in baseline if r['release_ms']>=u))
+                 for u in range(anchor+100,restore,100)]
+        quick=sorted(common+changes,key=lambda r:r['release_ms'])
+        assert next(r for r in quick if r['release_ms']==restore)['period_ms']==180
+        assert max(b['release_ms']-a['release_ms'] for a,b in zip(quick,quick[1:]))<=180
+        plan.update(case=former['case'],score_windows=former['score_windows'],budget_us=former['budget_us'],
+                    paired_release_ms=anchor,restored_ms=restore,graded_start_s=t,
+                    source_observations=hits[t])
+        plan['sources'].update({p.as_posix():digest(p) for p in (original,measured)})
+        for block,order in enumerate((('keep','fast'),('fast','keep'),('keep','fast')),1):
+            for arm in order:
+                plan['order'].append(dict(id=f'{block:02d}_{arm}',jobs=quick if arm=='fast' else baseline,
+                                          method='fixed'))
     else:
         plan['budget_us']=190000
         layout=case['layouts'][0]
@@ -125,8 +159,20 @@ def pipeline_score(folder,plan):
                      adoption_gap_ms=distribution([b-a for a,b in zip(adopted,adopted[1:])]))
         window_scores.append(score)
     gaps=[e['slack_ms'] for e in events if e['slack_ms'] is not None]
+    first=rows[0]
+    first_sample={key:first[key] for key in ('position','velocity','quaternion')} if first.get('sample_adopted_id')==0 else None
     response_us=sum((r['visible_ns']-r['release_ns'])/1000 for r in rows if 'visible_ns' in r)+sum(
         (r['dpu_start_ns']-r['visible_ns'])/1000 for r in rows if 'dpu_start_ns' in r)
+    prefix=next((r for r in rows if r['release_ms']==plan.get('paired_release_ms')),None)
+    prefix_state={k:prefix[k] for k in ('position','velocity','quaternion')} if prefix and 'position' in prefix else None
+    window_diagnostic={}
+    if 'graded_start_s' in plan:
+        target=next(w for w in plan['score_windows'] if w['start_s']==plan['graded_start_s'])
+        gate=list(gates(case,0))[target['gate']]
+        crossing=next_gate_time(tracks['Drone1'],gate,origin)
+        used=[e for e in events if e['adopted_ms'] is not None and crossing is not None
+              and e['tag']>prefix['tag'] and e['adopted_ms']<=crossing]
+        window_diagnostic=dict(crossing_ms=crossing,used_before_gate=used)
     return dict(planned=len(rows),actual_ontime=sum(t>=0 for t in gaps),ps_ontime=sum(e['status']=='adopted' for e in events),
         clock=raw['clock_consistent'],clock_width_ms=(raw['clock_offset_ns'][1]-raw['clock_offset_ns'][0])/1e6,
         receipt_before_cutoff=sum(e['receipt_before_cutoff'] for e in events),
@@ -136,7 +182,8 @@ def pipeline_score(folder,plan):
         input_ms=distribution([e['input_ms'] for e in events if e['input_ms'] is not None]),
         confirmation_ms=distribution([e['confirmation_ms'] for e in events if e['confirmation_ms'] is not None]),
         ready_busy_fraction=sum(e['ready_busy_us'] for e in events)/response_us if response_us else None,
-        status=dict(Counter(e['status'] for e in events)),initial=aligned_state(tracks['Drone1'],origin-20_000_000,origin,50_000_000))
+        status=dict(Counter(e['status'] for e in events)),initial=aligned_state(tracks['Drone1'],origin-20_000_000,origin,50_000_000),
+        first_sample=first_sample,prefix_state=prefix_state,**window_diagnostic)
 
 
 def recheck_score(folder):
@@ -180,6 +227,7 @@ def rescore(out,phase,reuse=False):
                 if not all(r.get('segments') for r in (x,y)):
                     continue
                 state=difference(x['initial'],y['initial']) if x['initial'] and y['initial'] else None
+                auxiliary=difference(x['first_sample'],y['first_sample']) if x.get('first_sample') and y.get('first_sample') else None
                 paired=bool(state and all(d<=cap for d,cap in zip(state,STATE_LIMITS)) and all(
                     r['clock'] and r['actual_ontime']==r['planned'] and not r['metrics']['Drone1']['contacts'] for r in (x,y)))
                 for a,b in zip(x['segments'],y['segments']):
@@ -188,8 +236,30 @@ def rescore(out,phase,reuse=False):
                     gain=a['equivalent_cm']-b['equivalent_cm']
                     margin=(b['margin_m']-a['margin_m'])*100
                     contrasts.append(dict(block=block,before=before,after=after,kind=a['kind'],start_s=a['start_s'],
-                        state=state,paired=paired,gain_cm=gain,margin_delta_cm=margin,after_margin_cm=b['margin_m']*100,
+                        state=state,first_sample_difference=auxiliary,paired=paired,gain_cm=gain,
+                        margin_delta_cm=margin,after_margin_cm=b['margin_m']*100,
                         extra_us=b['dpu_us']-a['dpu_us'],qualified=bool(paired and gain>=1 and margin>=-1.30 and b['margin_m']>0)))
+    elif phase=='window':
+        for block in (1,2,3):
+            x,y=(records.get(f'{block:02d}_{arm}',{}) for arm in ('keep','fast'))
+            if not x or not y:
+                continue
+            state=difference(x['prefix_state'],y['prefix_state']) if x.get('prefix_state') and y.get('prefix_state') else None
+            prefixes=[[(e['release_ms'],e['model']) for e in r.get('events',[]) if e['release_ms']<=plan['paired_release_ms']
+                        and e['adopted_ms'] is not None] for r in (x,y)]
+            same_prefix=bool(prefixes[0] and prefixes[0]==prefixes[1])
+            row=dict(block=block,state=state,same_prefix=same_prefix,paired=False,qualified=False)
+            if all(r.get('segments') for r in (x,y)):
+                a,b=(next(w for w in r['segments'] if w['start_s']==plan['graded_start_s']) for r in (x,y))
+                if all('equivalent_cm' in w and w['margin_m'] is not None for w in (a,b)):
+                    paired=bool(same_prefix and state and all(d<=lim for d,lim in zip(state,STATE_LIMITS)) and all(
+                        r['clock'] and r['actual_ontime']==r['planned'] and not r['metrics']['Drone1']['contacts'] for r in (x,y)))
+                    gain=a['equivalent_cm']-b['equivalent_cm']
+                    margin=(b['margin_m']-a['margin_m'])*100
+                    row.update(paired=paired,gain_cm=gain,margin_delta_cm=margin,after_margin_cm=b['margin_m']*100,
+                               extra_us=b['dpu_us']-a['dpu_us'],total_extra_us=y['dpu_us']-x['dpu_us'],
+                               qualified=bool(paired and gain>=1 and margin>=-1.30 and b['margin_m']>0))
+            contrasts.append(row)
     write_json(summary,dict(planned=len(plan['order']),records=records,contrasts=contrasts))
     return records
 
@@ -230,9 +300,9 @@ def run(out,phase,args):
 
 if __name__=='__main__':
     p=ArgumentParser(description=__doc__)
-    p.add_argument('action',choices=('recheck','pipeline','segments','freeze','rescore'))
+    p.add_argument('action',choices=('recheck','pipeline','segments','window','freeze','rescore'))
     p.add_argument('out',type=Path)
-    p.add_argument('--phase',choices=('recheck','pipeline','segments'))
+    p.add_argument('--phase',choices=('recheck','pipeline','segments','window'))
     p.add_argument('--binary')
     p.add_argument('--port',type=int,default=41593)
     p.add_argument('--sim-host',default='192.168.77.1')
