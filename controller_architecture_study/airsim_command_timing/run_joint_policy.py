@@ -148,19 +148,30 @@ def main():
             raise ValueError('fixed reference has a different route or budget')
         reference_table=reference['jobs']
         slots=reference['slots']
+    if 'experiment_identity' in plan:
+        binary_hash=(out/'arm_resources/SHA256SUMS.txt').read_text().split()[0]
+        if binary_hash!=plan['experiment_identity']['arm_sha256']:
+            raise ValueError('frozen ARM identity changed')
+        for path,expected in plan['experiment_identity']['scoring_sha256'].items():
+            if digest(Path(path))!=expected:
+                raise ValueError('frozen scorer changed: '+path)
     for name in slots:
         folder=out/name
         if folder.exists():
             print('Preserving first attempt',name,flush=True)
             continue
-        arm=name[-1]
+        spec=plan.get('trials',{}).get(name,{})
+        arm=spec.get('arm',name[-1])
+        case=plan['case']
+        if 'initial_offsets' in spec:
+            case={**case,'initial_offsets':spec['initial_offsets']}
+        table=reference_table if reference_table is not None else plan['arms'][arm]
         cfg=dict(costs=plan['costs'],ready_policy='edf')
         if arm=='C':
             cfg.update(ready_policy='joint18_v1',phase_mse=plan['phase_mse'],bends=plan['case']['bends'],
                        price_per_100us=plan['price_per_100us'])
         try:
-            fly(args,client,folder,plan['case'],reference_table if reference_table is not None else plan['arms'][arm],
-                plan['budget_us'],joint18=cfg,mode='PIPE')
+            fly(args,client,folder,case,table,plan['budget_us'],joint18=cfg,mode='PIPE')
             measured=score(folder)
             write_json(folder/'joint_score.json',measured)
             print(name,{k:v for k,v in measured.items() if k not in ('quality','shorter_intervals')},flush=True)
