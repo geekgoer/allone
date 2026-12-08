@@ -1,0 +1,166 @@
+"""Freeze and audit the end-to-end joint-policy pilot on the parallel DPU path."""
+import argparse
+from collections import Counter
+from pathlib import Path
+
+from .fullroute_plan import SPEED, VEHICLES, calendar, write_json
+from .joint18_catalog import RESULTS
+from .run_fullroute import fly, read, track_metrics
+from .run_single_period_contrast import digest
+from .turn_score import spatial_score
+
+
+def freeze(out):
+    path = out / 'joint_policy_freeze.json'
+    if path.exists():
+        raise FileExistsError(path)
+    phase_file = RESULTS / 'central_joint18_stage2_20261207_001/phase_summary.json'
+    route_file = RESULTS / 'central_switchback_duel_20261207_001/transfer_freeze.json'
+    measurements, old = read(phase_file), read(route_file)
+    models = measurements['models']
+    if set(map(int, models)) != set(range(1, 19)) or any(r['successes'] != 846 for r in models.values()):
+        raise ValueError('incomplete release001 development measurements')
+    case = old['case']
+    case['initial_phase_ms'] = [0, 0, 0]
+    base = [dict(j, model=9) for j in calendar(case, [180]*3)]
+    grid = []
+    for job in base:
+        grid.append(job)
+        t = job['release_ms'] + 90
+        # Only offer a midpoint when a regular endpoint exists in the horizon.
+        if t+90 < case['duration_ms']:
+            grid.append(dict(job, release_ms=t, optional=True))
+    grid.sort(key=lambda row: (row['release_ms'], row['priority']))
+    scheduled = [dict(job) for job in base]
+    for w in old['windows']:
+        cutoff = (w['switchback']['reversal_s']-.18)*1000
+        for job in [j for j in scheduled if j['vehicle'] == w['vehicle'] and j['release_ms'] >= cutoff][:2]:
+            job['model'] = 5
+    errors = {g: {m: r['groups']['development'][g]['int8_mse'] for m,r in models.items()}
+              for g in models['5']['groups']['development']}
+    out.mkdir(parents=True, exist_ok=True)
+    write_json(path, dict(case=case, budget_us=75000, costs=old['costs'], phase_mse=errors,
+                          price_per_100us=.04, arms=dict(A=base, B=scheduled, C=grid),
+                          sources={str(p): digest(p) for p in (phase_file,route_file)}))
+
+
+def score(folder):
+    raw, cfg = read(folder/'result.json'), read(folder/'config.json')
+    case, rows = cfg['case'], raw['requests']
+    if raw.get('ready_policy')!=cfg['joint18'].get('ready_policy','edf'):
+        raise ValueError('wrong dispatcher in board result')
+    audit, tracks = read(folder/'adoption_audit.json'), read(folder/'tracks.json')
+    planned = cfg['jobs']
+    if len(rows) != len(planned):
+        raise ValueError('incomplete reservation log')
+    expected = {i: j['model'] for i,j in enumerate(planned,1) if not j.get('optional')}
+    edits, orders, decisions = [], [], []
+    for j in rows:
+        d = j.get('joint_decision')
+        if not d:
+            continue
+        decisions.append(d)
+        if d['status'] == 'installed':
+            if d['state_tag'] != j['tag'] or j['status'] != 'adopted':
+                raise ValueError('unconfirmed source command')
+            targets = [d['end_tag']] + ([d['mid_tag']] if d['calls']==2 else [])
+            for tag in targets:
+                target = planned[tag-1]
+                if target['vehicle']!=j['vehicle'] or target['release_ms']<=j['release_ms']:
+                    raise ValueError('invalid target identity')
+                expected[tag]=d['model']
+                edits.append(tag)
+    journals={name:{ev['id']:ev for ev in a['events']} for name,a in audit.items()
+              if a.get('enabled') and a.get('vehicle')==name}
+    adopted={}
+    used=Counter()
+    origin=raw['server_origin_ns']
+    for tag,(row,job) in enumerate(zip(rows,planned),1):
+        if (row['tag'],row['vehicle'],row['release_ms'])!=(tag,job['vehicle'],job['release_ms']):
+            raise ValueError('reservation identity mismatch')
+        if tag not in expected:
+            if row['status']!='unused_opportunity' or 'dpu_start_ns' in row:
+                raise ValueError('unplanned dispatch')
+            continue
+        if row['model']!=expected[tag] or row.get('inferred_model',row['model'])!=expected[tag]:
+            raise ValueError('installed and executed models differ')
+        if 'inferred_model' in row:
+            used[row['inferred_model']]+=1
+        ev=journals.get(row['vehicle'],{}).get(tag,{})
+        if (ev.get('accepted') and ev.get('adopted_ns') and 'cutoff_ns' in row
+                and ev['previous']==row['sample_adopted_id'] and ev['expires_ns']==origin+row['cutoff_ns']
+                and ev['received_ns']<=ev['taken_ns']<=ev['adopted_ns']<=ev['expires_ns']):
+            adopted[tag]=ev['adopted_ns']
+        if row.get('ready_count',0)>1:
+            orders.append((tag,row['edf_first_tag']))
+    quality={v:dict(gates=track_metrics(tracks.get(v,[]),case,i,origin),
+                    bends=[spatial_score(tracks.get(v,[]),origin,case['layouts'][i],SPEED*a)
+                           for a,_ in case['bends'][i]]) for i,v in enumerate(VEHICLES)}
+    intervals=[]
+    for d in decisions:
+        if d['status']=='installed' and d['calls']==2:
+            tags=[d['state_tag'],d['mid_tag'],d['end_tag']]
+            intervals.append(dict(tags=tags,adoption_gaps_ms=[(adopted[b]-adopted[a])/1e6
+                                  if a in adopted and b in adopted else None for a,b in zip(tags,tags[1:])]))
+    return dict(clock_consistent=raw['clock_consistent'],planned=len(expected),on_time=len(adopted),
+                edited=len(edits),edited_on_time=sum(tag in adopted for tag in edits),models=dict(used),
+                decisions=dict(Counter(d['status'] for d in decisions)),
+                added_updates=sum(planned[tag-1].get('optional',False) for tag in expected),
+                contested=len(orders),different_from_edf=sum(a!=b for a,b in orders),
+                shorter_intervals=intervals,
+                dpu_us=raw['dpu_us'],budget_us=cfg['budget_us'],quality=quality)
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('action',choices=('freeze','jointpilot','jointcompare','score'))
+    p.add_argument('out',type=Path)
+    p.add_argument('--binary')
+    p.add_argument('--sim-host',default='192.168.77.1')
+    p.add_argument('--port',type=int,default=41593)
+    p.add_argument('--jump',default='vitis-vm')
+    p.add_argument('--board',default='axu3egb')
+    p.add_argument('--remote-dir',default='/home/root/tcs_dnn_actions_20261201_001/validated')
+    args=p.parse_args()
+    out=args.out
+    if args.action=='freeze':
+        freeze(out)
+        return
+    if args.action=='score':
+        print(score(out))
+        return
+    import airsim
+    plan=read(out/'joint_policy_freeze.json')
+    if not all(digest(Path(k))==v for k,v in plan['sources'].items()):
+        raise ValueError('frozen evidence changed')
+    args.joint18=True
+    client=airsim.MultirotorClient(ip=args.sim_host,port=args.port,timeout_value=8)
+    if not client.ping():
+        raise RuntimeError('simulator unavailable')
+    slots=['smoke_C'] if args.action=='jointpilot' else [
+        f'{k}_{arm}' for k,order in enumerate(('ABC','BCA','CAB'),1) for arm in order]
+    for name in slots:
+        folder=out/name
+        if folder.exists():
+            print('Preserving first attempt',name,flush=True)
+            continue
+        arm=name[-1]
+        cfg=dict(costs=plan['costs'],ready_policy='edf')
+        if arm=='C':
+            cfg.update(ready_policy='joint18_v1',phase_mse=plan['phase_mse'],bends=plan['case']['bends'],
+                       price_per_100us=plan['price_per_100us'])
+        try:
+            fly(args,client,folder,plan['case'],plan['arms'][arm],plan['budget_us'],joint18=cfg,mode='PIPE')
+            measured=score(folder)
+            write_json(folder/'joint_score.json',measured)
+            print(name,{k:v for k,v in measured.items() if k not in ('quality','shorter_intervals')},flush=True)
+        except Exception as error:
+            if folder.exists():
+                write_json(folder/'failure.json',dict(error=repr(error)))
+            if args.action=='jointpilot':
+                raise
+            print(name,repr(error),flush=True)
+
+
+if __name__=='__main__':
+    main()

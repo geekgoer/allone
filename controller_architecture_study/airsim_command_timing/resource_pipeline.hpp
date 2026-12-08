@@ -7,13 +7,36 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         f::Control output{};
         Ns release=0, ready=0, cutoff=0;
         std::uint64_t tag=0;
-        int model=0, cost=0;
-        bool computed=false;
+        int model=0, cost=0, service=0, service_cap=6000;
+        double weight=1.;
+        bool computed=false, optional=false, active=true;
     };
     const auto& settings=cfg.at("joint18");
     const auto& costs=settings.at("costs");
     const auto policy=settings.value("ready_policy",std::string("edf"));
-    require(policy=="edf" || policy=="fifo","invalid ready policy");
+    const bool joint=policy=="joint18_v1";
+    require(policy=="edf" || policy=="fifo" || joint,"invalid ready policy");
+    std::array<joint_policy::Pool,6> pools{};
+    std::vector<f::Trajectory> guides;
+    double price=0.;
+    if (joint) {
+        price=settings.at("price_per_100us");
+        require(std::isfinite(price) && price>0.,"invalid joint price");
+        for (const auto& layout:cfg.at("layouts")) guides.push_back(f::Trajectory::from_layout(layout));
+        int group=0;
+        for (const std::string phase:{"straight","entry","exit"}) for (const std::string trend:{"other","outward"}) {
+            const auto& errors=settings.at("phase_mse").at(phase+"/"+trend);
+            for (int m=1;m<=18;++m) {
+                const auto key=std::to_string(m);
+                auto& p=pools[group][m-1];
+                p={m,costs.at(key).at("api_us").get<int>(),costs.at(key).at("service_us").get<int>()+80,
+                   errors.at(key).get<double>()};
+                require(p.api>0 && p.service>=p.api && std::isfinite(p.mse) && p.mse>=0.,"invalid joint model");
+            }
+            require(pools[group++][4].mse>0.,"invalid joint normalizer");
+        }
+        require(settings.at("bends").size()==guides.size(),"missing route bends");
+    }
     const Ns horizon=cfg.at("duration_ms").get<Ns>()*ms;
     const Ns budget=cfg.at("budget_us").get<Ns>();
     const auto& layouts=cfg.at("layouts");
@@ -42,18 +65,44 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         require(plane<layouts.size(),"invalid pipeline owner");
         w.model=row.at("model");
         w.cost=costs.at(std::to_string(w.model)).at("api_us");
+        w.service=joint ? pools[0].at(w.model-1).service : w.cost;
+        w.optional=row.value("optional",false);
+        require(joint || !w.optional,"optional releases require joint policy");
+        w.active=!w.optional;
         w.release=origin+row.at("release_ms").get<Ns>()*ms;
         w.tag=i+1;
         require(w.release>=origin && w.release<origin+horizon && w.cost>0,"invalid pipeline job");
         if (!per_plane[plane].empty())
             require(w.release>jobs[per_plane[plane].back()].release,"same aircraft releases out of order");
         per_plane[plane].push_back(i);
-        required+=w.cost;
+        if (w.active) required+=w.cost;
         w.log=row;
         w.log["tag"]=w.tag;
         w.log["stable_job_id"]=w.tag;
         w.log["release_ns"]=relative(w.release);
         w.log["worker"]=plane;
+    }
+    if (joint) {
+        // Jobs can occupy the device only between release and cutoff. Bound
+        // interference using reservations even when peers have no fresh state.
+        std::vector<std::vector<unsigned>> neighbors(jobs.size());
+        for (unsigned i=0;i<jobs.size();++i) {
+            if (i) require(jobs[i-1].release<=jobs[i].release,"unordered joint grid");
+            for (unsigned k=i;k>0 && jobs[i].release-jobs[k-1].release<55*ms;--k) {
+                neighbors[i].push_back(k-1);
+                neighbors[k-1].push_back(i);
+            }
+        }
+        for (unsigned i=0;i<jobs.size();++i) {
+            const int share=6000/int(1+neighbors[i].size());
+            jobs[i].service_cap=std::min(jobs[i].service_cap,share);
+            for (auto k:neighbors[i]) jobs[k].service_cap=std::min(jobs[k].service_cap,share);
+        }
+        for (const auto& lane:per_plane) for (unsigned k=0;k<lane.size();++k) {
+            auto& w=jobs[lane[k]];
+            require(w.optional==bool(k%2) && (!k || w.release-jobs[lane[k-1]].release==90*ms)
+                    && w.service<=w.service_cap,"invalid joint reservation grid");
+        }
     }
     require(required<=budget,"pipeline table exceeds device reservation");
     std::mutex mutex;
@@ -75,8 +124,29 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             job.log["status"]=clock.latest(s.adopted)<=job.cutoff ? "adopted" : "adopted_late";
             version=s.id; held=s.adopted; unconfirmed=0;
         };
-        for (unsigned index:per_plane[plane]) {
+        const auto describe=[&](const Sample& s) {
+            const auto t=std::max(0.,s.position[0]/1.6);
+            const auto ref=guides[plane].evaluate(t);
+            const double e=s.position[1]-ref.position[1];
+            const double slope=s.velocity[1]-ref.velocity[1]*s.velocity[0]/1.6;
+            int phase=0;
+            for (const auto& bend:settings.at("bends").at(plane)) {
+                const double a=bend.at(0), b=bend.at(1);
+                if (t>=a && t<b+.45) {phase=t<(a+b)/2 ? 1 : 2; break;}
+            }
+            const bool outward=std::abs(e)>.01 && e*slope>0.;
+            return std::make_pair(2*phase+int(outward), e*slope>=0. ? std::abs(slope) : 0.);
+        };
+        const auto& lane=per_plane[plane];
+        for (unsigned k=0;k<lane.size();++k) {
+            const unsigned index=lane[k];
             auto& w=jobs[index];
+            if (!w.active) {
+                w.log["status"]="unused_opportunity";
+                {std::lock_guard<std::mutex> lock(mutex); ++completed;}
+                cv.notify_all();
+                continue;
+            }
             std::string phase="input";
             try {
                 until(w.release);
@@ -114,6 +184,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                     w.log["position"]=w.input.position;
                     w.log["velocity"]=w.input.velocity;
                     w.log["quaternion"]=w.input.quaternion;
+                    if (joint) w.weight=1.+describe(w.input).second*.180/.08;
                     {
                         std::unique_lock<std::mutex> lock(mutex);
                         if (!aborted) {
@@ -147,7 +218,45 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                                 ++polls;
                                 Sample s{};
                                 if (read_sample(link,names[plane],w.tag,s) && s.adopted) {
-                                    record_receipt(w,s); break;
+                                    record_receipt(w,s);
+                                    if (joint && !w.optional && k+2<lane.size() && clock.latest(s.adopted)<=w.cutoff) {
+                                        const auto started=now();
+                                        const auto state=describe(s);
+                                        auto& mid=jobs[lane[k+1]];
+                                        auto& end=jobs[lane[k+2]];
+                                        const auto& pool=pools[state.first];
+                                        const auto& base=pool[end.model-1];
+                                        joint_policy::Choice pick;
+                                        const char* outcome="no_feasible_change";
+                                        {
+                                            std::lock_guard<std::mutex> lock(mutex);
+                                            const auto room=budget-required+end.cost;
+                                            pick=joint_policy::choose(pool,pool[4].mse,state.second,price,
+                                                int(room),end.service_cap,mid.service_cap);
+                                            const auto commit=now();
+                                            if (aborted || clock.latest(s.stamp)>commit || commit-clock.earliest(s.stamp)>freshness ||
+                                                commit+ms>=mid.release || end.release+55*ms>clock.earliest(s.adopted)+250*ms)
+                                                outcome="expired_or_unmatched";
+                                            else if (pick.calls && (pick.calls==2 || pick.id!=base.id)) {
+                                                const auto& m=pool[pick.id-1];
+                                                required+=pick.cost-end.cost;
+                                                end.model=m.id; end.cost=m.api; end.service=m.service;
+                                                if (pick.calls==2) {
+                                                    mid.active=true; mid.model=m.id; mid.cost=m.api; mid.service=m.service;
+                                                }
+                                                outcome="installed";
+                                            } else if (pick.calls) outcome="keep";
+                                        }
+                                        for (auto* changed:{&mid,&end}) if (changed->active) {
+                                            changed->log["model"]=changed->model;
+                                            changed->log["period_ms"]=mid.active ? 90 : 180;
+                                        }
+                                        w.log["joint_decision"]={{"state_tag",s.id},{"group",state.first},
+                                            {"sample_server_ns",s.stamp},{"growth_mps",state.second},{"score",pick.calls ? Json(pick.score) : Json(nullptr)},
+                                            {"calls",pick.calls},{"model",pick.id},{"status",outcome},{"mid_tag",mid.tag},
+                                            {"end_tag",end.tag},{"decision_us",(now()-started)/1000}};
+                                    }
+                                    break;
                                 }
                                 until(now()+600000);
                             }
@@ -174,15 +283,27 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         while (completed<jobs.size()) {
             Work** next=nullptr;
             for (auto& w:ready) if (w) {
-                if (!next || (policy=="edf" ? std::tie(w->cutoff,w->ready,w->tag)<std::tie((*next)->cutoff,(*next)->ready,(*next)->tag)
+                if (!next || (policy!="fifo" ? std::tie(w->cutoff,w->ready,w->tag)<std::tie((*next)->cutoff,(*next)->ready,(*next)->tag)
                                            : std::tie(w->ready,w->tag)<std::tie((*next)->ready,(*next)->tag))) next=&w;
             }
             if (!next) { cv.wait(lock); continue; }
+            if (joint) {
+                std::array<joint_policy::Ready,3> group{};
+                int count=0;
+                for (int owner=0;owner<3;++owner) if (ready[owner]) {
+                    const auto& job=*ready[owner];
+                    group[count++]={owner,job.service,job.cutoff/1000,job.ready/1000,job.weight};
+                }
+                const auto edf=*next;
+                next=&ready[joint_policy::dispatch(group,count,now()/1000)];
+                (*next)->log["ready_count"]=count;
+                (*next)->log["edf_first_tag"]=edf->tag;
+            }
             auto& w=**next;
             *next=nullptr;
             lock.unlock();
             w.log["dispatch_ns"]=relative(now());
-            if (now()+5*ms+w.cost*1000>=w.cutoff || spent+w.cost>budget)
+            if (now()+(joint ? 6 : 5)*ms+w.service*1000>=w.cutoff || spent+w.cost>budget)
                 w.log["status"]=spent+w.cost>budget ? "dpu_budget_exhausted" : "late_before_dpu";
             else {
                 w.log["dpu_start_ns"]=relative(now());
@@ -199,6 +320,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                 }
             }
             lock.lock();
+            if (joint) required+=std::max<Ns>(0,w.log.value("dpu_run_us",Ns(0))-w.cost);
             w.computed=true;
             cv.notify_all();
         }

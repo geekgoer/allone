@@ -3,6 +3,9 @@
 #include "features/features.hpp"
 #include "joint_live.hpp"
 #include "deferred_recheck.hpp"
+#ifdef FALCON_RESOURCE_PIPELINE
+#include "joint_policy.hpp"
+#endif
 #include "local_dpu.hpp"
 #include <rpc/client.h>
 #include <rpc/rpc_error.h>
