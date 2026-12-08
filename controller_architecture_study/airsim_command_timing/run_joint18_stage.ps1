@@ -3,7 +3,7 @@ param(
     [string]$Python = 'F:/Airsim/AirSim/PythonClient/.venv/Scripts/python.exe',
     [string]$ExistingBlocks = 'controller_architecture_study/results/central_turn_models_20261207_001/Blocks_audit',
     [switch]$Solo,
-    [ValidateSet('switchback','duel','transfer','recheck','pipeline','segments','window','jointpilot','jointcompare')][string]$NextTrial,
+    [ValidateSet('switchback','duel','transfer','recheck','pipeline','segments','window','jointpilot','jointcompare','jointreference')][string]$NextTrial,
     [switch]$Formal
 )
 $ErrorActionPreference = 'Stop'
@@ -35,13 +35,13 @@ if ($Formal) {
     if ($NextTrial -ne 'transfer') { throw 'Formal uses the validated transfer runtime.' }
     $action = 'formal'
 }
-if ($NextTrial -in @('recheck','pipeline','segments','window','jointpilot','jointcompare')) {
+if ($NextTrial -in @('recheck','pipeline','segments','window','jointpilot','jointcompare','jointreference')) {
     $action=$NextTrial
     $build='build_resources'
     $localBuild='arm_resources'
     $pointer='board_resources_binary.txt'
 }
-if ($NextTrial -in @('jointpilot','jointcompare')) {
+if ($NextTrial -in @('jointpilot','jointcompare','jointreference')) {
     $mod='controller_architecture_study.airsim_command_timing.run_joint_policy'
 }
 $snapshot = ssh -o BatchMode=yes vitis-vm 'ssh -o BatchMode=yes axu3egb "ps; netstat -anu"'

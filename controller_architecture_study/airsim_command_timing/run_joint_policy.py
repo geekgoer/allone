@@ -113,7 +113,7 @@ def score(folder):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action',choices=('freeze','jointpilot','jointcompare','score'))
+    p.add_argument('action',choices=('freeze','jointpilot','jointcompare','jointreference','score'))
     p.add_argument('out',type=Path)
     p.add_argument('--binary')
     p.add_argument('--sim-host',default='192.168.77.1')
@@ -139,6 +139,15 @@ def main():
         raise RuntimeError('simulator unavailable')
     slots=['smoke_C'] if args.action=='jointpilot' else [
         f'{k}_{arm}' for k,order in enumerate(('ABC','BCA','CAB'),1) for arm in order]
+    if args.action=='jointcompare':
+        slots=plan.get('comparison_slots',slots)
+    reference_table=None
+    if args.action=='jointreference':
+        reference=read(out/'fixed_reference_freeze.json')
+        if digest(out/'joint_policy_freeze.json')!=reference['source_sha256']:
+            raise ValueError('fixed reference has a different route or budget')
+        reference_table=reference['jobs']
+        slots=reference['slots']
     for name in slots:
         folder=out/name
         if folder.exists():
@@ -150,7 +159,8 @@ def main():
             cfg.update(ready_policy='joint18_v1',phase_mse=plan['phase_mse'],bends=plan['case']['bends'],
                        price_per_100us=plan['price_per_100us'])
         try:
-            fly(args,client,folder,plan['case'],plan['arms'][arm],plan['budget_us'],joint18=cfg,mode='PIPE')
+            fly(args,client,folder,plan['case'],reference_table if reference_table is not None else plan['arms'][arm],
+                plan['budget_us'],joint18=cfg,mode='PIPE')
             measured=score(folder)
             write_json(folder/'joint_score.json',measured)
             print(name,{k:v for k,v in measured.items() if k not in ('quality','shorter_intervals')},flush=True)
