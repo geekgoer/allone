@@ -2,6 +2,11 @@
 Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int port,
                            const Json& cfg, const Json& spec, psdpu::LocalDpu& dpu) {
     struct Work {
+        struct ReadyLog {
+            std::uint64_t tag=0;
+            Ns cutoff=0, ready=0;
+            joint_policy::Ready item{};
+        };
         Json log;
         Sample input{};
         f::Control output{};
@@ -9,12 +14,18 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         std::uint64_t tag=0;
         int model=0, cost=0, service=0, service_cap=6000;
         double weight=1.;
+        std::array<ReadyLog,3> dispatch_jobs{};
+        Ns dispatch_choice=0, dispatch_start=0;
+        int dispatch_count=0;
         bool computed=false, optional=false, active=true;
     };
     const auto& settings=cfg.at("joint18");
     const auto& costs=settings.at("costs");
     const auto policy=settings.value("ready_policy",std::string("edf"));
     const bool joint=policy=="joint18_v1";
+    const bool dispatch_audit=settings.count("joint_dispatch")!=0;
+    const auto dispatch_mode=settings.value("joint_dispatch",std::string("sigma"));
+    require(!dispatch_audit || (joint && (dispatch_mode=="sigma" || dispatch_mode=="edf")),"invalid joint dispatcher");
     const bool patch=settings.count("gate_patch")!=0;
     const auto gate_patch=settings.value("gate_patch",Json::object());
     require(!patch || policy=="edf","gate patch requires the fixed EDF dispatcher");
@@ -319,11 +330,12 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                                         const auto& base=pool[end.model-1];
                                         joint_policy::Choice pick;
                                         const char* outcome="no_feasible_change";
+                                        int room=0;
                                         {
                                             std::lock_guard<std::mutex> lock(mutex);
-                                            const auto room=budget-required+end.cost;
+                                            room=int(budget-required+end.cost);
                                             pick=joint_policy::choose(pool,pool[4].mse,state.second,price,
-                                                int(room),end.service_cap,mid.service_cap);
+                                                room,end.service_cap,mid.service_cap);
                                             const auto commit=now();
                                             if (aborted || clock.latest(s.stamp)>commit || commit-clock.earliest(s.stamp)>freshness ||
                                                 commit+ms>=mid.release || end.release+55*ms>clock.earliest(s.adopted)+250*ms)
@@ -346,6 +358,8 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                                             {"sample_server_ns",s.stamp},{"growth_mps",state.second},{"score",pick.calls ? Json(pick.score) : Json(nullptr)},
                                             {"calls",pick.calls},{"model",pick.id},{"status",outcome},{"mid_tag",mid.tag},
                                             {"end_tag",end.tag},{"decision_us",(now()-started)/1000}};
+                                        if (dispatch_audit) w.log["joint_inputs"]={{"room_us",room},
+                                            {"end_service_us",end.service_cap},{"mid_service_us",mid.service_cap}};
                                     }
                                     break;
                                 }
@@ -378,22 +392,43 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                                            : std::tie(w->ready,w->tag)<std::tie((*next)->ready,(*next)->tag))) next=&w;
             }
             if (!next) { cv.wait(lock); continue; }
+            std::array<joint_policy::Ready,3> group{};
+            std::array<std::uint64_t,3> tags{};
+            std::array<Ns,3> cutoffs{}, readiness{};
+            int count=0;
+            Ns decision_start=0;
+            std::uint64_t edf_tag=0;
             if (joint) {
-                std::array<joint_policy::Ready,3> group{};
-                int count=0;
                 for (int owner=0;owner<3;++owner) if (ready[owner]) {
                     const auto& job=*ready[owner];
-                    group[count++]={owner,job.service,job.cutoff/1000,job.ready/1000,job.weight};
+                    group[count]={owner,job.service,job.cutoff/1000,job.ready/1000,job.weight};
+                    if (dispatch_audit) {
+                        tags[count]=job.tag; cutoffs[count]=job.cutoff; readiness[count]=job.ready;
+                    }
+                    ++count;
                 }
-                const auto edf=*next;
-                next=&ready[joint_policy::dispatch(group,count,now()/1000)];
-                (*next)->log["ready_count"]=count;
-                (*next)->log["edf_first_tag"]=edf->tag;
+                edf_tag=(*next)->tag;
+                decision_start=now();
+                if (dispatch_mode=="sigma" && (!dispatch_audit || count>1))
+                    next=&ready[joint_policy::dispatch(group,count,decision_start/1000)];
             }
+            const auto decision_cost=dispatch_audit ? now()-decision_start : 0;
             auto& w=**next;
             *next=nullptr;
             lock.unlock();
             w.log["dispatch_ns"]=relative(now());
+            if (joint) {
+                w.log["ready_count"]=count;
+                w.log["edf_first_tag"]=edf_tag;
+            }
+            if (dispatch_audit) {
+                w.dispatch_choice=decision_cost;
+                if (count>1) {
+                    w.dispatch_start=decision_start;
+                    w.dispatch_count=count;
+                    for (int i=0;i<count;++i) w.dispatch_jobs[i]={tags[i],cutoffs[i],readiness[i],group[i]};
+                }
+            }
             if (now()+(joint ? 6 : 5)*ms+w.service*1000>=w.cutoff || spent+w.cost>budget)
                 w.log["status"]=spent+w.cost>budget ? "dpu_budget_exhausted" : "late_before_dpu";
             else {
@@ -429,8 +464,20 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         consistent=std::max(clock.low,last.low)<=std::min(clock.high,last.high);
     } catch (const std::exception&) {}
     Json rows=Json::array();
-    for (auto& job:jobs) rows.push_back(std::move(job.log));
+    for (auto& job:jobs) {
+        if (dispatch_audit && job.log.count("dispatch_ns")) job.log["dispatch_choice_ns"]=job.dispatch_choice;
+        if (job.dispatch_count>1) {
+            auto list=Json::array();
+            for (int i=0;i<job.dispatch_count;++i) {
+                const auto& e=job.dispatch_jobs[i];
+                list.push_back({{"tag",e.tag},{"owner",e.item.owner},{"service_us",e.item.service},{"weight",e.item.weight},
+                                {"cutoff_ps_ns",e.cutoff},{"ready_ps_ns",e.ready}});
+            }
+            job.log["dispatch_snapshot"]={{"time_ps_ns",job.dispatch_start},{"jobs",std::move(list)}};
+        }
+        rows.push_back(std::move(job.log));
+    }
     return {{"clock_consistent",consistent},{"clock_offset_ns",{clock.low,clock.high}},
         {"server_origin_ns",clock.server_cutoff(origin)},{"dpu_us",spent},{"requests",rows},
-        {"dpu",dpu.identity()},{"pipeline",true},{"ready_policy",policy}};
+        {"dpu",dpu.identity()},{"pipeline",true},{"ready_policy",policy},{"joint_dispatch",dispatch_mode}};
 }
