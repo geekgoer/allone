@@ -3,7 +3,7 @@ param(
     [string]$Python = 'F:/Airsim/AirSim/PythonClient/.venv/Scripts/python.exe',
     [string]$ExistingBlocks = 'controller_architecture_study/results/central_turn_models_20261207_001/Blocks_audit',
     [switch]$Solo,
-    [ValidateSet('switchback','duel','transfer','recheck','pipeline','segments','window','jointpilot','jointcompare','jointreference','gatesidewind','routegust','dispatchduel')][string]$NextTrial,
+    [ValidateSet('switchback','duel','transfer','recheck','pipeline','segments','window','jointpilot','jointcompare','jointreference','gatesidewind','routegust','dispatchduel','segmentlive')][string]$NextTrial,
     [switch]$Formal
 )
 $ErrorActionPreference = 'Stop'
@@ -52,6 +52,12 @@ if ($NextTrial -eq 'routegust') {
 }
 if ($NextTrial -eq 'dispatchduel') {
     $mod='controller_architecture_study.airsim_command_timing.dispatch_duel'
+}
+if ($NextTrial -eq 'segmentlive') {
+    $mod='controller_architecture_study.airsim_command_timing.run_segment_live'
+    $build='build_duel'
+    $localBuild='arm_duel'
+    $pointer='board_duel_binary.txt'
 }
 $snapshot = ssh -o BatchMode=yes vitis-vm 'ssh -o BatchMode=yes axu3egb "ps; netstat -anu"'
 if ($LASTEXITCODE -ne 0 -or $snapshot -match 'pool237_runner|ps_central_admission|ps_obligation|ps_onboard|tail_recovery|benchmark_segments') {

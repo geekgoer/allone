@@ -1,4 +1,6 @@
 // Included by ps_central_admission.cpp in the board-only split build.
+struct DuelKernelTime { Ns begin=0, input_ready=0, kernel_end=0, output_ready=0; };
+
 struct DuelKernel {
     const char *in,*out;
     DPUKernel* kernel;
@@ -15,12 +17,14 @@ struct DuelKernel {
     }
     ~DuelKernel() { dpuDestroyTask(task); dpuDestroyKernel(kernel); }
     template<std::size_t N,std::size_t M>
-    Ns apply(std::array<std::int8_t,N>& a,std::array<std::int8_t,M>& b) {
+    Ns apply(std::array<std::int8_t,N>& a,std::array<std::int8_t,M>& b,DuelKernelTime* clock) {
+        const auto begin=now();
         require(dpuSetInputTensorInHWCInt8(task,in,a.data(),N)==0,"split input");
         const auto t=now();
         require(dpuRunTask(task)==0,"split DPU");
         const auto end=now();
         require(dpuGetOutputTensorInHWCInt8(task,out,b.data(),M)==0,"split output");
+        if (clock) *clock={begin,t,end,now()};
         return end-t;
     }
 };
@@ -33,21 +37,21 @@ struct DuelSplit {
         std::uint64_t tag=0, sample_version=0;
         Ns sample_time=0;
     };
-    bool front(const Sample& s,std::uint64_t tag,Activation& a,Ns& cost) {
+    bool front(const Sample& s,std::uint64_t tag,Activation& a,Ns& cost,DuelKernelTime* clock=nullptr) {
         std::array<std::int8_t,240> raw{};
         for (std::size_t i=0;i<s.raw.size();++i) {
             const float v=((s.raw[i]-kXMean[i])/kXStd[i])*16.f;
             if (!std::isfinite(v) || v<=-129.f || v>=128.f) return false;
             raw[i]=static_cast<std::int8_t>(v);
         }
-        cost=prefix.apply(raw,a.data);
+        cost=prefix.apply(raw,a.data,clock);
         a.tag=tag; a.sample_version=s.id; a.sample_time=s.stamp;
         return true;
     }
-    f::Control back(const Sample& s,std::uint64_t tag,Activation& a,Ns& cost) {
+    f::Control back(const Sample& s,std::uint64_t tag,Activation& a,Ns& cost,DuelKernelTime* clock=nullptr) {
         require(a.tag==tag && a.sample_version==s.id && a.sample_time==s.stamp,"split activation belongs to another command");
         std::array<std::int8_t,4> y{};
-        cost=suffix.apply(a.data,y);
+        cost=suffix.apply(a.data,y,clock);
         f::Control out{};
         for (std::size_t i=0;i<y.size();++i) out[i]=(float(y[i])*(1.f/16.f))*kUStd[i]+kUMean[i];
         return out;
@@ -60,7 +64,9 @@ Json run_duel(rpc::client& rpc,const std::string& host,int port,const Json& cfg,
     const auto hit=cfg.at("probe").get<std::size_t>();
     const int offset=cfg.at("offset_us");
     const auto policy=cfg.at("policy").get<std::string>();
-    require(hit>0 && hit+1<release_ms.size() && (offset==-700 || offset==800) &&
+    const bool audit=cfg.value("audit_segment_timing",false);
+    const bool phase_ok=audit ? (offset==400 || offset==800 || offset==1200) : (offset==-700 || offset==800);
+    require(hit>0 && hit+1<release_ms.size() && phase_ok &&
            (policy=="whole" || policy=="defer" || policy=="split"),"invalid duel plan");
     const std::array<std::string,2> names{{"Drone1","Drone2"}};
     const auto calibration=f::Calibration::from_json(spec.at("calibration"));
@@ -68,6 +74,7 @@ Json run_duel(rpc::client& rpc,const std::string& host,int port,const Json& cfg,
     // Compare the exact two-segment path used below against the resident whole model.
     std::ifstream vectors(cfg.at("goldens").get<std::string>());
     unsigned gold=0;
+    Json golden=Json::array();
     std::string line;
     while (std::getline(vectors,line)) {
         std::istringstream f(line);
@@ -75,11 +82,16 @@ Json run_duel(rpc::client& rpc,const std::string& host,int port,const Json& cfg,
         for (auto& v:s.raw) require(bool(f>>v),"bad split golden input");
         const auto whole=dpu.infer(11,s.raw);
         Ns a=0,b=0;
+        DuelKernelTime pa,pb;
         DuelSplit::Activation token;
-        require(!whole.status && split.front(s,1,token,a),"golden DPU failure");
-        const auto output=split.back(s,1,token,b);
+        require(!whole.status && split.front(s,1,token,a,&pa),"golden DPU failure");
+        const auto output=split.back(s,1,token,b,&pb);
         for (std::size_t i=0;i<output.size();++i)
             require(std::abs(output[i]-whole.output[i])<1.e-5,"split output differs from whole");
+        if (audit) golden.push_back({{"index",gold},{"whole",whole.output},{"split",output},
+            {"whole_api_ns",(whole.run_end_us-whole.run_start_us)*1000},{"prefix_api_ns",a},{"suffix_api_ns",b},
+            {"prefix_write_ns",pa.input_ready-pa.begin},{"prefix_read_ns",pa.output_ready-pa.kernel_end},
+            {"suffix_write_ns",pb.input_ready-pb.begin},{"suffix_read_ns",pb.output_ready-pb.kernel_end}});
         ++gold;
     }
     require(gold==32,"missing split goldens");
@@ -98,7 +110,7 @@ Json run_duel(rpc::client& rpc,const std::string& host,int port,const Json& cfg,
     Ns spent=0;
     const Ns cap=cfg.at("budget_us").get<Ns>()*1000;
     const auto rel=[&](Ns t){return t ? t-origin : 0;};
-    struct Task { Sample sample{}; Ns release=0,ready=0,cutoff=0; };
+    struct Task { Sample sample{}; Ns release=0,ready=0,cutoff=0,visibility_before=0,visibility_after=0; };
     for (std::size_t j=0;j<release_ms.size();++j) {
         const bool probe=j==hit;
         std::array<Task,2> tasks;
@@ -124,7 +136,9 @@ Json run_duel(rpc::client& rpc,const std::string& host,int port,const Json& cfg,
                     }
                     until(now()+250000);
                 }
+                job.visibility_before=now();
                 visible[i].store(true,std::memory_order_release);
+                job.visibility_after=now();
             });
         }
         auto logged=[&](int i){
@@ -182,6 +196,10 @@ Json run_duel(rpc::client& rpc,const std::string& host,int port,const Json& cfg,
             row["dpu_start_ns"]=rel(now());
             const auto result=dpu.infer(i==0?11:5,job.sample.raw);
             row["dpu_done_ns"]=rel(now());
+            if (audit) {
+                row["kernel_start_ns"]=rel(Ns(result.run_start_us)*1000);
+                row["kernel_end_ns"]=rel(Ns(result.run_end_us)*1000);
+            }
             const Ns api=(result.run_end_us-result.run_start_us)*1000;
             row["dpu_api_ns"]=api;
             spent+=api;
@@ -212,6 +230,10 @@ Json run_duel(rpc::client& rpc,const std::string& host,int port,const Json& cfg,
                 const Ns short_due=tasks[1].release+36*ms;
                 const bool hold_window=short_bound>choice && short_bound+8*ms<short_due &&
                     short_bound+9500*1000<donor_due;
+                if (audit) {
+                    duel["short_bound_ns"]=rel(short_bound);
+                    duel["hold_allowed"]=hold_window;
+                }
                 if (policy=="defer" && hold_window) {
                     while (!done(1) && now()<short_bound) std::this_thread::yield();
                     duel["wait_end_ns"]=rel(now());
@@ -222,19 +244,21 @@ Json run_duel(rpc::client& rpc,const std::string& host,int port,const Json& cfg,
                     DuelSplit::Activation token;
                     const auto begin=now();
                     Ns a=0,b=0;
-                    const bool ok=split.front(tasks[0].sample,tag(0),token,a);
+                    DuelKernelTime pa,pb;
+                    const bool ok=split.front(tasks[0].sample,tag(0),token,a,&pa);
                     const auto middle=now();
                     if (!ok) {
                         row["status"]="split_input_rejected"; recorded[0]=row;
                         fetches[1].get(); whole(1);
                     } else {
                         while (!done(1) && now()<short_bound) std::this_thread::yield();
-                        const bool can_yield=done(1) && tasks[1].ready && now()+8*ms<tasks[1].cutoff &&
-                            now()+9500*1000<tasks[0].cutoff;
+                        const auto decision=now();
+                        const bool can_yield=done(1) && tasks[1].ready && decision+8*ms<tasks[1].cutoff &&
+                            decision+9500*1000<tasks[0].cutoff;
                         duel["yielded"]=can_yield;
                         if (can_yield) whole(1);
                         const auto resume=now();
-                        const auto value=split.back(tasks[0].sample,tag(0),token,b);
+                        const auto value=split.back(tasks[0].sample,tag(0),token,b,&pb);
                         const auto end=now();
                         spent+=a+b;
                         row["dpu_start_ns"]=rel(begin);
@@ -243,6 +267,16 @@ Json run_duel(rpc::client& rpc,const std::string& host,int port,const Json& cfg,
                         row["segments"]={{"prefix_end_ns",rel(middle)},{"suffix_start_ns",rel(resume)},
                             {"prefix_wall_ns",middle-begin},{"suffix_wall_ns",end-resume},
                             {"input_version",token.sample_version},{"input_sample_server_ns",token.sample_time}};
+                        if (audit) {
+                            row["segments"]["token_owner"]=token.tag;
+                            row["segments"]["boundary_decision_ns"]=rel(decision);
+                            row["segments"]["prefix_kernel_start_ns"]=rel(pa.input_ready);
+                            row["segments"]["prefix_kernel_end_ns"]=rel(pa.kernel_end);
+                            row["segments"]["suffix_kernel_start_ns"]=rel(pb.input_ready);
+                            row["segments"]["suffix_kernel_end_ns"]=rel(pb.kernel_end);
+                            row["segments"]["prefix_output_read_ns"]=pa.output_ready-pa.kernel_end;
+                            row["segments"]["suffix_input_write_ns"]=pb.input_ready-pb.begin;
+                        }
                         send(0,row,value);
                         if (!can_yield) {fetches[1].get(); whole(1);}
                     }
@@ -252,7 +286,15 @@ Json run_duel(rpc::client& rpc,const std::string& host,int port,const Json& cfg,
                 fetches[0].get();
             }
         }
-        for (int i:{0,1}) rows.push_back(completed[i].valid() ? completed[i].get() : recorded[i]);
+        for (int i:{0,1}) {
+            if (fetches[i].valid()) fetches[i].get();
+            auto row=completed[i].valid() ? completed[i].get() : recorded[i];
+            if (audit && tasks[i].ready) {
+                row["visible_before_ns"]=rel(tasks[i].visibility_before);
+                row["visible_after_ns"]=rel(tasks[i].visibility_after);
+            }
+            rows.push_back(std::move(row));
+        }
         if (probe) duel["requests"]={rows[rows.size()-2],rows[rows.size()-1]};
         if (!adopted[0] || !adopted[1] || version[0]!=tag(0) || version[1]!=tag(1))
             break;
@@ -261,5 +303,6 @@ Json run_duel(rpc::client& rpc,const std::string& host,int port,const Json& cfg,
     const auto end=calibrate(rpc);
     return Json{{"server_origin_ns",clock.server_cutoff(origin)},{"clock_offset_ns",{clock.low,clock.high}},
         {"clock_consistent",std::max(end.low,clock.low)<=std::min(end.high,clock.high)},
-        {"duel",duel},{"requests",rows},{"dpu_api_ns",spent},{"golden_pass",gold}};
+        {"end_clock_offset_ns",{end.low,end.high}},{"duel",duel},{"requests",rows},
+        {"dpu_api_ns",spent},{"golden_pass",gold},{"golden_outputs",std::move(golden)}};
 }

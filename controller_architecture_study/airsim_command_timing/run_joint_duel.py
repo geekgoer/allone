@@ -41,6 +41,8 @@ def trial(args,out,plan,row):
     route=plan['route']
     cfg=dict(release_ms=plan['release_ms'],probe=plan['marker'],layout=route['layout'],
              policy=row['policy'],offset_us=row['offset_us'],budget_us=plan['budget_us'],goldens=GOLD)
+    if plan.get('audit_segment_timing'):
+        cfg['audit_segment_timing']=True
     out.mkdir()
     write_json(out/'config.json',cfg)
     client=airsim.MultirotorClient(ip=args.sim_host,port=args.port,timeout_value=8)
@@ -67,12 +69,25 @@ def trial(args,out,plan,row):
                     height=gates['height_m'],thickness=gates['bar_m'],object_prefix='DpuDuel_',
                     vehicle_world_offsets=offsets):
                 client.simPause(True)
-                for name in NAMES:
+                for i,name in enumerate(NAMES):
                     initial=airsim.KinematicsState()
-                    initial.position=airsim.Vector3r(*reference(route['layout'],0))
-                    initial.linear_velocity=airsim.Vector3r(*reference(route['layout'],0,1))
+                    pos=list(reference(route['layout'],0))
+                    vel=list(reference(route['layout'],0,1))
+                    dy,dvy=row.get('initial',[(0.,0.)]*2)[i]
+                    pos[1]+=dy
+                    vel[1]+=dvy
+                    initial.position=airsim.Vector3r(*pos)
+                    initial.linear_velocity=airsim.Vector3r(*vel)
                     client.simSetKinematics(initial,True,vehicle_name=name)
                     client.client.call('falconFeatureAuditBegin',name)
+                if cfg.get('audit_segment_timing'):
+                    host=[]
+                    for _ in range(2):
+                        stamp=client.client.call('falconTraceClock')
+                        state=client.getMultirotorState(vehicle_name=NAMES[0])
+                        close=client.client.call('falconTraceClock')
+                        host.append(dict(host_ns=stamp,host_end_ns=close,sim_ns=state.timestamp))
+                    write_json(out/'paused_clock.json',host)
                 stop=Event()
                 with ThreadPoolExecutor(max_workers=2) as pool:
                     traces=[pool.submit(collect,stop,args.sim_host,args.port,v,True) for v in NAMES]
