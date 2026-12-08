@@ -11,6 +11,7 @@ from pathlib import Path
 from statistics import median
 import subprocess
 from threading import Event
+from time import perf_counter_ns
 
 import numpy as np
 
@@ -118,8 +119,28 @@ def summarize(folder):
                 error=read(folder/'failure.json').get('error') if (folder/'failure.json').exists() else None)
 
 
+def drive_wind(args, stop, origin, schedule, records):
+    import airsim
+
+    client=airsim.MultirotorClient(ip=args.sim_host,port=args.port,timeout_value=2)
+    try:
+        for target_ms, vector in schedule:
+            target=origin+round(target_ms*1e6)
+            if stop.wait(max(0,(target-perf_counter_ns())/1e9)):
+                break
+            began=perf_counter_ns()
+            try:
+                client.simSetWind(airsim.Vector3r(*vector))
+            finally:
+                records.append(dict(target_ms=target_ms,started_ns=began,returned_ns=perf_counter_ns(),wind=vector))
+    finally:
+        began=perf_counter_ns()
+        client.simSetWind(airsim.Vector3r(0.,0.,0.))
+        records.append(dict(cleanup=True,started_ns=began,returned_ns=perf_counter_ns(),wind=[0.,0.,0.]))
+
+
 def fly(args, client, folder, case, calendar, budget, order_probe=0, observation_ms=0, period_window=None, joint18=None,
-        vehicles=VEHICLES, mode="ROUTE"):
+        vehicles=VEHICLES, mode="ROUTE", wind=None):
     import airsim
 
     folder.mkdir()
@@ -133,6 +154,8 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
         cfg['period_window']=period_window
     if joint18 is not None:
         cfg['joint18']=joint18
+    if wind is not None:
+        cfg['report_origin']=True
     write_json(folder/'config.json',dict(case=case,binary=args.binary,**cfg))
     with (folder/'board.log').open('w',encoding='utf-8') as err, subprocess.Popen(
             remote(args,args.remote_dir+'/fixed.json'),stdin=subprocess.PIPE,stdout=subprocess.PIPE,
@@ -178,18 +201,44 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
                     for name in vehicles:
                         client.client.call('falconFeatureAuditBegin',name)
                 stop=Event()
-                with ThreadPoolExecutor(max_workers=len(vehicles)) as pool:
+                with ThreadPoolExecutor(max_workers=len(vehicles)+(wind is not None)) as pool:
                     futures=[pool.submit(collect,stop,args.sim_host,args.port,v,bool(period_window) or joint18 is not None)
                              for v in vehicles]
+                    wind_future=None
+                    wind_records=[]
+                    origin=None
+                    first=''
                     try:
                         client.simPause(False)
-                        stdout,_=board.communicate(input='GO '+mode+' '+json.dumps(cfg)+'\n',timeout=38)
+                        start='GO '+mode+' '+json.dumps(cfg)+'\n'
+                        if wind is not None:
+                            board.stdin.write(start)
+                            board.stdin.close()
+                            board.stdin=None
+                            first=pool.submit(board.stdout.readline).result(timeout=6)
+                            origin=json.loads(first)['route_origin_ns']
+                            wind_future=pool.submit(drive_wind,args,stop,origin,wind,wind_records)
+                            start=None
+                        stdout,_=board.communicate(input=start,timeout=38)
                     except subprocess.TimeoutExpired:
                         board.kill()
                         stdout,_=board.communicate()
+                    except BaseException:
+                        board.kill()
+                        raise
                     finally:
                         stop.set()
                         client.simPause(True)
+                        if wind is not None:
+                            failure=None
+                            try:
+                                if wind_future:
+                                    wind_future.result()
+                            except Exception as error:
+                                failure=repr(error)
+                                client.simSetWind(airsim.Vector3r(0.,0.,0.))
+                            finally:
+                                write_json(folder/'wind.json',dict(origin_ns=origin,schedule=wind,rpc=wind_records,error=failure))
                 tracks={}
                 for name,future in zip(vehicles,futures):
                     try:
@@ -197,7 +246,7 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
                     except Exception as e:
                         (folder/f'{name}_trace_error.txt').write_text(repr(e),encoding='utf-8')
                 write_json(folder/'tracks.json',tracks)
-                (folder/'board.stdout').write_text(stdout,encoding='utf-8')
+                (folder/'board.stdout').write_text(first+stdout,encoding='utf-8')
                 if joint18 is not None:
                     audits={}
                     for name in vehicles:

@@ -15,11 +15,14 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     const auto& costs=settings.at("costs");
     const auto policy=settings.value("ready_policy",std::string("edf"));
     const bool joint=policy=="joint18_v1";
+    const bool patch=settings.count("gate_patch")!=0;
+    const auto gate_patch=settings.value("gate_patch",Json::object());
+    require(!patch || policy=="edf","gate patch requires the fixed EDF dispatcher");
     require(policy=="edf" || policy=="fifo" || joint,"invalid ready policy");
     std::array<joint_policy::Pool,6> pools{};
     std::vector<f::Trajectory> guides;
     double price=0.;
-    if (joint) {
+    if (joint || patch) {
         price=settings.at("price_per_100us");
         require(std::isfinite(price) && price>0.,"invalid joint price");
         for (const auto& layout:cfg.at("layouts")) guides.push_back(f::Trajectory::from_layout(layout));
@@ -54,6 +57,8 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     for (std::size_t i=0;i<layouts.size();++i)
         require(main_rpc.call("falconFeatureInitialize",names[i],layouts[i].dump(),
             std::uint64_t(clock.server_cutoff(origin)),0.).as<bool>(),"pipeline initialization failed");
+    if (cfg.value("report_origin",false))
+        std::cout<<Json{{"route_origin_ns",clock.server_cutoff(origin)}}.dump()<<std::endl;
     const auto relative=[&](Ns t){return t-origin;};
     std::vector<Work> jobs(table.size());
     std::array<std::vector<unsigned>,3> per_plane;
@@ -65,9 +70,9 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         require(plane<layouts.size(),"invalid pipeline owner");
         w.model=row.at("model");
         w.cost=costs.at(std::to_string(w.model)).at("api_us");
-        w.service=joint ? pools[0].at(w.model-1).service : w.cost;
+        w.service=(joint || patch) ? pools[0].at(w.model-1).service : w.cost;
         w.optional=row.value("optional",false);
-        require(joint || !w.optional,"optional releases require joint policy");
+        require(joint || patch || !w.optional,"optional releases require adaptation");
         w.active=!w.optional;
         w.release=origin+row.at("release_ms").get<Ns>()*ms;
         w.tag=i+1;
@@ -82,7 +87,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         w.log["release_ns"]=relative(w.release);
         w.log["worker"]=plane;
     }
-    if (joint) {
+    if (joint || patch) {
         // Jobs can occupy the device only between release and cutoff. Bound
         // interference using reservations even when peers have no fresh state.
         std::vector<std::vector<unsigned>> neighbors(jobs.size());
@@ -98,10 +103,32 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             jobs[i].service_cap=std::min(jobs[i].service_cap,share);
             for (auto k:neighbors[i]) jobs[k].service_cap=std::min(jobs[k].service_cap,share);
         }
-        for (const auto& lane:per_plane) for (unsigned k=0;k<lane.size();++k) {
+        if (joint) for (const auto& lane:per_plane) for (unsigned k=0;k<lane.size();++k) {
             auto& w=jobs[lane[k]];
             require(w.optional==bool(k%2) && (!k || w.release-jobs[lane[k-1]].release==90*ms)
                     && w.service<=w.service_cap,"invalid joint reservation grid");
+        }
+        if (patch) {
+            unsigned optional=0, matches=0;
+            const Ns root=gate_patch.at("probe_ms").get<Ns>()*ms;
+            const auto owner=gate_patch.at("vehicle").get<std::string>();
+            for (std::size_t i=0;i<per_plane.size();++i) {
+                const auto& lane=per_plane[i];
+                for (std::size_t k=0;k<lane.size();++k) {
+                    const auto& w=jobs[lane[k]];
+                    require(w.service<=w.service_cap,"B fixed reservation exceeds local share");
+                    optional+=w.optional;
+                    if (names[i]==owner && w.release==origin+root) {
+                        require(k+3<lane.size() && !w.optional && jobs[lane[k+1]].optional &&
+                            jobs[lane[k+1]].release==w.release+90*ms && !jobs[lane[k+2]].optional &&
+                            jobs[lane[k+2]].release==w.release+180*ms && !jobs[lane[k+3]].optional &&
+                            jobs[lane[k+3]].release-jobs[lane[k+2]].release+55*ms<=250*ms,
+                            "invalid gate patch or recovery neighbors");
+                        ++matches;
+                    }
+                }
+            }
+            require(optional==1 && matches==1,"gate patch must reserve exactly one midpoint");
         }
     }
     require(required<=budget,"pipeline table exceeds device reservation");
@@ -141,6 +168,9 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         for (unsigned k=0;k<lane.size();++k) {
             const unsigned index=lane[k];
             auto& w=jobs[index];
+            const bool probe=patch && names[plane]==gate_patch.at("vehicle").get<std::string>() &&
+                             relative(w.release)/ms==gate_patch.at("probe_ms").get<Ns>();
+            if (probe) w.log["gate_decision"]={{"status","missing_matched_receipt"}};
             if (!w.active) {
                 w.log["status"]="unused_opportunity";
                 {std::lock_guard<std::mutex> lock(mutex); ++completed;}
@@ -219,6 +249,67 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                                 Sample s{};
                                 if (read_sample(link,names[plane],w.tag,s) && s.adopted) {
                                     record_receipt(w,s);
+                                    if (probe) {
+                                        auto& mid=jobs[lane[k+1]];
+                                        auto& end=jobs[lane[k+2]];
+                                        const auto g=gate_patch.at("geometry");
+                                        const double dx=s.position[0]-g["x"].get<double>();
+                                        const double dy=s.position[1]-g["y"].get<double>();
+                                        const double nx=g["nx"], ny=g["ny"];
+                                        const double v=s.velocity[0]*nx+s.velocity[1]*ny;
+                                        const double eta=v>.3 ? -(dx*nx+dy*ny)/v : -1.;
+                                        const double projected=-ny*(dx+eta*s.velocity[0])+nx*(dy+eta*s.velocity[1]);
+                                        const auto ref=guides[plane].evaluate(std::max(0.,s.position[0]/1.6));
+                                        const double ey=s.position[1]-ref.position[1];
+                                        const double slope=s.velocity[1]-ref.velocity[1]*s.velocity[0]/1.6;
+                                        const auto state=describe(s);
+                                        const int side=gate_patch.at("side");
+                                        const bool trigger=side*ey>=gate_patch.at("min_error_m").get<double>() &&
+                                            side*slope>=gate_patch.at("min_growth_mps").get<double>() && side*projected>0.;
+                                        const auto& pool=pools[state.first];
+                                        joint_policy::Choice pick;
+                                        const char* outcome="below_threshold";
+                                        Ns decision_ns=0;
+                                        {
+                                            std::lock_guard<std::mutex> lock(mutex);
+                                            const Ns current=now();
+                                            decision_ns=relative(current);
+                                            const auto cutoff=std::min(mid.release+55*ms,clock.earliest(s.adopted)+250*ms);
+                                            const auto later=end.release+55*ms;
+                                            const int room=int(budget-required+end.cost);
+                                            if (trigger) pick=joint_policy::choose(pool,pool[4].mse,state.second,price,
+                                                          room,end.service_cap,mid.service_cap);
+                                            if (aborted || version!=w.tag || clock.latest(s.adopted)>w.cutoff ||
+                                                clock.latest(s.stamp)>current || current-clock.earliest(s.stamp)>freshness)
+                                                outcome="state_invalid";
+                                            else if (trigger) {
+                                                const Ns first=pick.calls==2 ? mid.release : end.release;
+                                                if (current+ms>=mid.release || cutoff<mid.release+24*ms ||
+                                                    later>clock.earliest(s.adopted)+250*ms ||
+                                                    eta<gate_patch.at("reaction_s").get<double>()+double(first-current+55*ms)/1.e9)
+                                                    outcome="too_late";
+                                                else if (!pick.calls) outcome="cost_or_service";
+                                                else if (pick.calls==1 && pick.id==end.model) outcome="same_as_B";
+                                                else if (!gate_patch.at("enable").get<bool>()) outcome="shadow_would_install";
+                                                else {
+                                                    const auto& model=pool[pick.id-1];
+                                                    required+=pick.cost-end.cost;
+                                                    end.model=model.id; end.cost=model.api; end.service=model.service;
+                                                    end.log["model"]=model.id;
+                                                    if (pick.calls==2) {
+                                                        mid.active=true; mid.model=model.id; mid.cost=model.api; mid.service=model.service;
+                                                        mid.log["model"]=model.id;
+                                                    }
+                                                    outcome="installed";
+                                                }
+                                            }
+                                        }
+                                        w.log["gate_decision"]={{"status",outcome},{"trigger",trigger},{"state_tag",s.id},
+                                            {"sample_server_ns",s.stamp},{"state_adopted_server_ns",s.adopted},
+                                            {"decision_ns",decision_ns},{"position",s.position},{"velocity",s.velocity},
+                                            {"ey_m",ey},{"slope_mps",slope},{"projected_gate_y_m",projected},{"eta_s",eta},
+                                            {"model",pick.id},{"calls",pick.calls},{"mid_tag",mid.tag},{"end_tag",end.tag}};
+                                    }
                                     if (joint && !w.optional && k+2<lane.size() && clock.latest(s.adopted)<=w.cutoff) {
                                         const auto started=now();
                                         const auto state=describe(s);
@@ -320,7 +411,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                 }
             }
             lock.lock();
-            if (joint) required+=std::max<Ns>(0,w.log.value("dpu_run_us",Ns(0))-w.cost);
+            if (joint || patch) required+=std::max<Ns>(0,w.log.value("dpu_run_us",Ns(0))-w.cost);
             w.computed=true;
             cv.notify_all();
         }
