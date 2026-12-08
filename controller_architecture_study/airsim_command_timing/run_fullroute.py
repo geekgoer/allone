@@ -118,7 +118,8 @@ def summarize(folder):
                 error=read(folder/'failure.json').get('error') if (folder/'failure.json').exists() else None)
 
 
-def fly(args, client, folder, case, calendar, budget, order_probe=0, observation_ms=0, period_window=None, joint18=None):
+def fly(args, client, folder, case, calendar, budget, order_probe=0, observation_ms=0, period_window=None, joint18=None,
+        vehicles=VEHICLES, mode="ROUTE"):
     import airsim
 
     folder.mkdir()
@@ -144,15 +145,15 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
             client.simPause(False)
             if joint18 is not None:
                 client.simSetWind(airsim.Vector3r(0.,0.,0.))
-            for name in VEHICLES:
+            for name in vehicles:
                 client.enableApiControl(True,vehicle_name=name)
                 if not client.armDisarm(True,vehicle_name=name):
                     raise RuntimeError('arming failed for '+name)
-            for lift in [client.takeoffAsync(timeout_sec=6,vehicle_name=v) for v in VEHICLES]:
+            for lift in [client.takeoffAsync(timeout_sec=6,vehicle_name=v) for v in vehicles]:
                 lift.join()
-            with spawn_gate_sequences(client,{v:list(gates(case,i)) for i,v in enumerate(VEHICLES)},
+            with spawn_gate_sequences(client,{v:list(gates(case,i)) for i,v in enumerate(vehicles)},
                     width=case['width_m'],height=case['height_m'],thickness=case['bar_m'],
-                    object_prefix='FullRoute_',vehicle_world_offsets=dict(zip(VEHICLES,case['offsets']))) as frame:
+                    object_prefix='FullRoute_',vehicle_world_offsets=dict(zip(vehicles,case['offsets']))) as frame:
                 objects=[]
                 for bar in frame.objects:
                     p=client.simGetObjectPose(bar.name).position
@@ -162,7 +163,7 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
                     objects.append(dict(name=bar.name,position=position,scale=list(bar.scale)))
                 write_json(folder/'gates.json',objects)
                 client.simPause(True)
-                for i,name in enumerate(VEHICLES):
+                for i,name in enumerate(vehicles):
                     initial=airsim.KinematicsState()
                     pos=reference(case['layouts'][i],0)
                     vel=reference(case['layouts'][i],0,1)
@@ -174,15 +175,15 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
                     initial.linear_velocity=airsim.Vector3r(*(float(x) for x in vel))
                     client.simSetKinematics(initial,True,vehicle_name=name)
                 if joint18 is not None:
-                    for name in VEHICLES:
+                    for name in vehicles:
                         client.client.call('falconFeatureAuditBegin',name)
                 stop=Event()
-                with ThreadPoolExecutor(max_workers=3) as pool:
+                with ThreadPoolExecutor(max_workers=len(vehicles)) as pool:
                     futures=[pool.submit(collect,stop,args.sim_host,args.port,v,bool(period_window) or joint18 is not None)
-                             for v in VEHICLES]
+                             for v in vehicles]
                     try:
                         client.simPause(False)
-                        stdout,_=board.communicate(input='GO ROUTE '+json.dumps(cfg)+'\n',timeout=38)
+                        stdout,_=board.communicate(input='GO '+mode+' '+json.dumps(cfg)+'\n',timeout=38)
                     except subprocess.TimeoutExpired:
                         board.kill()
                         stdout,_=board.communicate()
@@ -190,7 +191,7 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
                         stop.set()
                         client.simPause(True)
                 tracks={}
-                for name,future in zip(VEHICLES,futures):
+                for name,future in zip(vehicles,futures):
                     try:
                         tracks[name]=future.result()
                     except Exception as e:
@@ -199,7 +200,7 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
                 (folder/'board.stdout').write_text(stdout,encoding='utf-8')
                 if joint18 is not None:
                     audits={}
-                    for name in VEHICLES:
+                    for name in vehicles:
                         try:
                             audits[name]=json.loads(client.client.call('falconFeatureAudit',name))
                         except Exception as e:

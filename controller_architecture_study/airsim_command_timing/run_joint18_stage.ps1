@@ -3,7 +3,7 @@ param(
     [string]$Python = 'F:/Airsim/AirSim/PythonClient/.venv/Scripts/python.exe',
     [string]$ExistingBlocks = 'controller_architecture_study/results/central_turn_models_20261207_001/Blocks_audit',
     [switch]$Solo,
-    [ValidateSet('switchback','duel','transfer')][string]$NextTrial,
+    [ValidateSet('switchback','duel','transfer','recheck','pipeline','segments')][string]$NextTrial,
     [switch]$Formal
 )
 $ErrorActionPreference = 'Stop'
@@ -25,7 +25,8 @@ if ($NextTrial) {
     $mod = if ($NextTrial -eq 'switchback') {
         'controller_architecture_study.airsim_command_timing.run_switchback'
     } elseif ($NextTrial -eq 'duel') { 'controller_architecture_study.airsim_command_timing.run_joint_duel' }
-    else { 'controller_architecture_study.airsim_command_timing.run_switch_transfer' }
+    elseif ($NextTrial -eq 'transfer') { 'controller_architecture_study.airsim_command_timing.run_switch_transfer' }
+    else { 'controller_architecture_study.airsim_command_timing.run_resource_study' }
     $build = "build_$NextTrial"
     $localBuild = "arm_$NextTrial"
     $pointer = "board_${NextTrial}_binary.txt"
@@ -34,13 +35,19 @@ if ($Formal) {
     if ($NextTrial -ne 'transfer') { throw 'Formal uses the validated transfer runtime.' }
     $action = 'formal'
 }
+if ($NextTrial -in @('recheck','pipeline','segments')) {
+    $action=$NextTrial
+    $build='build_resources'
+    $localBuild='arm_resources'
+    $pointer='board_resources_binary.txt'
+}
 $snapshot = ssh -o BatchMode=yes vitis-vm 'ssh -o BatchMode=yes axu3egb "ps; netstat -anu"'
 if ($LASTEXITCODE -ne 0 -or $snapshot -match 'pool237_runner|ps_central_admission|ps_obligation|ps_onboard|tail_recovery|benchmark_segments') {
     throw 'Board is unavailable or running another experiment.'
 }
 if (netstat -ano -p tcp | Select-String ':41593\s+.*LISTENING') { throw 'AirSim 41593 is occupied.' }
 $w = (Get-Content -LiteralPath "$Output/build_host_path.txt" -Raw).Trim()
-if ($w -notmatch '^/tmp/tcs_joint18_(?:main|switchback)_[A-Za-z0-9]+$') { throw 'Invalid build directory.' }
+if ($w -notmatch '^/tmp/tcs_joint18_(?:main|switchback|resources)_[A-Za-z0-9]+$') { throw 'Invalid build directory.' }
 $checksum = (Get-Content -LiteralPath "$Output/$localBuild/SHA256SUMS.txt").Split(' ')[0]
 $hash = (Get-FileHash -LiteralPath "$Output/$localBuild/ps_central_admission").Hash.ToLowerInvariant()
 if ($hash -cne $checksum) { throw 'ARM binary hash mismatch.' }

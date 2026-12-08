@@ -15,12 +15,16 @@ deps="$runtime/build_deps"
 elfs=("$models"/elf/dpu_*.elf)
 test "${#elfs[@]}" -eq 18
 duel=()
+pipeline=()
+if [[ -n "${FALCON_RESOURCE_PIPELINE:-}" ]]; then
+    pipeline=(-DFALCON_RESOURCE_PIPELINE)
+fi
 if [[ -n "${FALCON_DUEL_ELFS:-}" ]]; then
     duel=(-DFALCON_DUEL -I"$models" -I"${DNNDK_HEADERS:?missing DNNDK headers}"
           "$FALCON_DUEL_ELFS/dpu_rb11_seg_a.elf" "$FALCON_DUEL_ELFS/dpu_rb11_seg_b.elf")
 fi
 $CXX -O2 -ffp-contract=off -std=c++14 -Wall -Wextra -pthread -I"$src" -I"$deps" -I"$rpc_headers" \
     "$script/ps_central_admission.cpp" "$src/features/features.cpp" "$deps/local_dpu.o" \
-    "$deps/librpc.a" "${elfs[@]}" "${duel[@]}" -L"$libs" -Wl,-rpath-link,"$libs" \
+    "$deps/librpc.a" "${elfs[@]}" "${duel[@]}" "${pipeline[@]}" -L"$libs" -Wl,-rpath-link,"$libs" \
     -ln2cube -lhineon -ldpuaol -ldl -o "$build/ps_central_admission"
 (cd "$build" && sha256sum ps_central_admission > SHA256SUMS.txt)

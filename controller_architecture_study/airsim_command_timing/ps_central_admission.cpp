@@ -2,6 +2,7 @@
 // release/model change with protected outside reservations.
 #include "features/features.hpp"
 #include "joint_live.hpp"
+#include "deferred_recheck.hpp"
 #include "local_dpu.hpp"
 #include <rpc/client.h>
 #include <rpc/rpc_error.h>
@@ -9,6 +10,10 @@
 #include <array>
 #include <chrono>
 #include <fstream>
+#include <functional>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
@@ -73,16 +78,31 @@ struct Sample {
 };
 
 bool read_sample(rpc::client& rpc, const std::string& vehicle, std::uint64_t expected, Sample& sample,
-                 std::uint64_t alternate=0) {
+                 std::uint64_t alternate=0, Json* observation=nullptr) {
+    const Ns started=now();
+    auto log=[&](const char* status) {
+        if (observation) {
+            (*observation)["began_ps_ns"]=started;
+            (*observation)["ended_ps_ns"]=now();
+            (*observation)["expected"]=expected;
+            (*observation)["outcome"]=status;
+        }
+    };
     Json packet;
     try {
         packet=Json::parse(rpc.call("falconFeatureRead",vehicle).as<std::string>());
     } catch (const rpc::timeout&) {
+        log("rpc_timeout");
         return false; // Caller records an expired sample or missing adoption.
     }
-    if (packet.is_null()) return false;
+    if (packet.is_null()) { log("empty"); return false; }
     const auto seen=packet.at("applied_id").get<std::uint64_t>();
-    if (seen!=expected && (!alternate || seen!=alternate)) return false;
+    if (observation) {
+        (*observation)["returned"]=seen;
+        (*observation)["sample_server_ns"]=packet.at("sample_ns");
+        (*observation)["adopted_server_ns"]=packet.at("adopted_ns");
+    }
+    if (seen!=expected && (!alternate || seen!=alternate)) { log("other_version"); return false; }
     require(packet.at("vehicle")==vehicle && packet.at("raw237").size()==237,"invalid RAW237 identity");
     sample.id=seen;
     sample.stamp=packet.at("sample_ns").get<Ns>();
@@ -98,11 +118,15 @@ bool read_sample(rpc::client& rpc, const std::string& vehicle, std::uint64_t exp
         sample.velocity[i]=packet.at("velocity").at(i).get<double>();
     }
     for (std::size_t i=0;i<4;++i) sample.quaternion[i]=packet.at("quaternion").at(i).get<double>();
+    log("matching_version");
     return true;
 }
 
 #ifdef FALCON_DUEL
 #include "joint_duel.hpp"
+#endif
+#ifdef FALCON_RESOURCE_PIPELINE
+#include "resource_pipeline.hpp"
 #endif
 
 // Decide with the two owners of the common reservation. The planner has
@@ -696,6 +720,7 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
     joint18::Calendar agenda(booked);
     require(!local || agenda.remaining()<=budget,"joint base exceeds device budget");
     Json joint_decisions=Json::array();
+    const bool delayed=local && joint_cfg.value("delayed_recheck",false);
     std::set<std::string> completed_actions;
     std::array<joint18::State,3> matched_state{};
     std::array<Sample,3> latest{};
@@ -754,10 +779,44 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
     Json probe=nullptr;
     Json observation=nullptr;
     Ns next_slot=0;
+    struct Retained {
+        joint18::Recheck probe;
+        std::function<void(Ns,const std::string&)> finalize;
+    };
+    std::array<Retained,3> retained;
+    const auto service_rechecks=[&](Ns ordinary) {
+        if (!delayed) return;
+        while (true) {
+            int selected=-1;
+            std::string action;
+            Ns wake=ordinary;
+            for (int i:{0,1,2}) {
+                const auto& r=retained[i];
+                if (!r.finalize) continue;
+                const std::string next=r.probe.action(matched_state[i],last_sent[i],rel(now())/1000,ordinary);
+                if (next!="wait" && next!="no_gap") {
+                    selected=i; action=next; break;
+                }
+                if (next=="wait" && r.probe.not_before+3000<ordinary)
+                    wake=std::min(wake,r.probe.not_before);
+            }
+            if (selected>=0) {
+                auto finish=std::move(retained[selected].finalize);
+                retained[selected].finalize={};
+                finish(ordinary,action);
+            } else if (wake<ordinary) {
+                // This is the executor's idle wait before the next release.
+                // No command-send call waits for adoption.
+                until(origin+wake*1000);
+            } else return;
+        }
+    };
     for (std::size_t index=0;index<calendar.size();++index) {
         joint18::Job current{};
         Json scheduled=calendar[index];
         if (local) {
+            const auto prior=agenda.next(next_slot);
+            if (prior) service_rechecks(agenda.at(prior).start);
             const auto id=agenda.next(next_slot);
             require(id!=0,"joint agenda exhausted early");
             current=agenda.at(id);
@@ -870,7 +929,7 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
         f::Control physical;
         std::copy_n(output.output.begin(),physical.size(),physical.begin());
         const auto u=f::native_rpc_command(f::prepare_live_command(physical,calibration));
-        auto assess=[&](const Sample& s) {
+        auto assess=[&,plane](const Sample& s) {
             const double t=std::max(0.,s.position[0]/1.6);
             const auto ref=guides[plane].evaluate(t);
             const double e=s.position[1]-ref.position[1];
@@ -927,21 +986,29 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
         row["receiver_accepted"]=unknown ? Json(nullptr) : Json(accepted);
         row["status"]=accepted || unknown ? "adoption_unknown" : "command_rejected";
         rows.push_back(row);
+        Json initial_recheck=nullptr;
         if (accepted || unknown) {
             pending[plane]=tag;
             // An immediate lightweight use of the existing snapshot RPC.
             // If it is too soon, the next matching input can resolve adoption.
-            if (read_sample(rpc,name,tag,sample)) {
+            if (read_sample(rpc,name,tag,sample,0,decision.is_null() ? nullptr : &initial_recheck)) {
                 reconcile(plane,sample);
                 if (local) cache(plane,sample);
             }
         }
         if (!decision.is_null()) {
+            decision["first_read"]=initial_recheck;
+            decision["first_review_ns"]=rel(now());
+            decision["first_matched"]=joint18::matches(matched_state[plane],tag,rel(now())/1000);
+            decision["rpc_return_ns"]=row.at("command_rpc_return_ns");
+            auto finish=[&,plane,tag,accepted,unknown,assess,planning_work,transition,
+                         plans=std::move(plans),trial_window=std::move(trial_window),decision=std::move(decision)]
+                         (Ns next_r,const std::string& source) mutable {
             const Ns recheck_begin=now();
-            const auto next=agenda.next(next_slot);
-            auto next_r=next ? agenda.at(next).start : horizon/1000;
             std::set<int> refreshed;
             int reads=0;
+            decision["recheck_source"]=source;
+            decision["read_attempts"]=Json::array();
             const auto time_for_rpc=[&]{
                 return rel(now())/1000+3000<std::min(next_r,transition.expires);
             };
@@ -949,14 +1016,18 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
                 if (!expected || !time_for_rpc() || !refreshed.insert(owner).second) return;
                 rpc.set_timeout(2);
                 Sample after{};
+                Json observed;
                 ++reads;
-                if (read_sample(rpc,vehicles[owner],expected,after)) {
+                if (read_sample(rpc,vehicles[owner],expected,after,0,&observed)) {
                     reconcile(owner,after);
                     cache(owner,after);
                 }
+                observed["vehicle"]=vehicles[owner];
+                decision["read_attempts"].push_back(observed);
                 rpc.set_timeout(12);
             };
-            if (!joint18::matches(matched_state[plane],tag,rel(now())/1000) && (accepted || unknown))
+            if ((source=="read" || source=="immediate") &&
+                !joint18::matches(matched_state[plane],tag,rel(now())/1000) && (accepted || unknown))
                 refresh(plane,tag);
             const auto preview=assess(latest[plane]);
             bool risk=preview[2]>=trial_window.value("threshold_m",.08);
@@ -970,6 +1041,7 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
             const bool need=evaluation=="mechanism" || risk;
             std::string qualifier=transition.check(matched_state[plane],rel(now())/1000,need);
             if (!(accepted || unknown)) qualifier="normal_submission_rejected";
+            if (source=="expired" || source=="superseded") qualifier=source;
             decision["confirmed_ns"]=rel(now());
             decision["matched_after"]=matched_state[plane].command;
             decision["matching_sample_lower_us"]=matched_state[plane].sample;
@@ -1045,12 +1117,26 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
             decision["prepare_work_ns"]=planning_work;
             decision["check_elapsed_ns"]=now()-recheck_begin;
             joint_decisions.push_back(decision);
+            };
+            const auto next=agenda.next(next_slot);
+            const auto ordinary=next ? agenda.at(next).start : horizon/1000;
+            if (retained[plane].finalize) {
+                retained[plane].finalize(ordinary,"superseded");
+                retained[plane].finalize={};
+            }
+            if (delayed && (accepted || unknown) && !joint18::matches(matched_state[plane],tag,rel(now())/1000))
+                retained[plane]={{tag,std::max(rel(now())/1000,row.at("command_rpc_return_ns").get<Ns>()/1000+4000),
+                                  transition.expires},std::move(finish)};
+            else
+                finish(ordinary,delayed ? "reuse" : "immediate");
         }
     }
     // There is no next release to carry the last receipt. Read those
     // proofs while SimpleFlight's 250 ms feature command is still active.
     // This happens after every planned control release.
+    service_rechecks(horizon/1000);
     until(origin+horizon+20*ms);
+    for (auto& r:retained) if (r.finalize) r.finalize(horizon/1000,"expired");
     for (int i=0;i<3;++i) if (pending[i]) {
         Sample receipt{};
         if (read_sample(rpc,vehicles[i],pending[i],receipt)) reconcile(i,receipt);
@@ -1155,6 +1241,13 @@ int main(int argc,char** argv) {
         if (go.compare(0,8,"GO DUEL ")==0) {
             require(joint18_mode,"duel requires release001 all-model runtime");
             std::cout<<run_duel(rpc,argv[1],port,Json::parse(go.substr(8)),spec,dpu).dump()<<std::endl;
+            return 0;
+        }
+#endif
+#ifdef FALCON_RESOURCE_PIPELINE
+        if (go.compare(0,8,"GO PIPE ")==0) {
+            require(joint18_mode,"parallel pipeline requires release001 all-model runtime");
+            std::cout<<run_resource_pipeline(rpc,argv[1],port,Json::parse(go.substr(8)),spec,dpu).dump()<<std::endl;
             return 0;
         }
 #endif

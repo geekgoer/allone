@@ -1,4 +1,5 @@
 #include "joint_live.hpp"
+#include "deferred_recheck.hpp"
 #include <cassert>
 #include <chrono>
 #include <iostream>
@@ -26,6 +27,15 @@ int main() {
     assert(transition.check({98,98,16000,15800},17000,true)=="unexpected_version");
     assert(transition.check(fresh,99000,true)=="published_or_late");
     assert(transition.check(fresh,55000,true)=="waiting_matching_sample");
+    const Recheck review{97,18000,100000};
+    assert(std::string(review.action(old,97,17000,23000))=="wait");
+    assert(std::string(review.action(old,97,18000,23000))=="read");
+    assert(std::string(review.action(old,97,18000,20000))=="no_gap");
+    assert(std::string(review.action(ack_only,97,18000,23000))=="read");
+    assert(std::string(review.action(fresh,97,18000,19000))=="reuse");
+    assert(std::string(review.action(fresh,98,18000,23000))=="superseded");
+    assert(std::string(review.action({98,98,16000,15800},97,18000,23000))=="superseded");
+    assert(std::string(review.action(fresh,97,99000,120000))=="expired");
 
     Calendar c(baseline());
     c.publish(1);
