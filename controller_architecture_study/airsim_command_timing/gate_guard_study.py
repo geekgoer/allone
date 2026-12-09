@@ -159,14 +159,15 @@ def calibration(client,out,log):
     return passed
 
 
-def run_one(out,args,client,plan,name,spec,log):
+def run_one(out,args,client,plan,name,spec,log,fleet=None):
     folder=out/name
     if folder.exists():
         return
     base=plan['cases'][spec['case']]
     case=dict(plan['case'], initial_offsets=base['initial'],physical_gate_audit=True,
               gate_widths={TARGET:{str(GATE):base['opening']+plan['case']['bar_m']}})
-    fleet=table(plan,spec)
+    if fleet is None:
+        fleet=table(plan,spec)
     offset=log.stat().st_size
     print('RUN',name,spec['action'],spec['start_ms'],flush=True)
     try:
