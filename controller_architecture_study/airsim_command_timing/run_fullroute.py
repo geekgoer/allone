@@ -33,8 +33,8 @@ def jobs(path):
 
 
 def track_metrics(track, case, plane, origin):
-    def margin(crossing):
-        horizontal=(case['width_m']-case['bar_m'])/2-abs(crossing.lateral_offset)
+    def margin(crossing, width):
+        horizontal=(width-case['bar_m'])/2-abs(crossing.lateral_offset)
         vertical=(case['height_m']-case['bar_m'])/2-abs(crossing.vertical_offset)
         return min(horizontal,vertical)-case['body_plus_margin_m']
 
@@ -42,7 +42,8 @@ def track_metrics(track, case, plane, origin):
     marks=[]
     for gate in gates(case,plane):
         cross=next((c for a,b in zip(positions,positions[1:]) if (c:=segment_gate_crossing(a,b,gate))),None)
-        marks.append(None if cross is None else margin(cross))
+        width=case.get('gate_widths', {}).get(VEHICLES[plane], {}).get(str(gate.index),case['width_m'])
+        marks.append(None if cross is None else margin(cross,width))
     report=dict(gates=len(marks), plane_crossings=sum(m is not None for m in marks),
                 aperture_crossings=sum(m is not None and m > -case['body_plus_margin_m'] for m in marks),
                 body_clear_crossings=sum(m is not None and m > 0 for m in marks),
@@ -176,14 +177,21 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
                 lift.join()
             with spawn_gate_sequences(client,{v:list(gates(case,i)) for i,v in enumerate(vehicles)},
                     width=case['width_m'],height=case['height_m'],thickness=case['bar_m'],
-                    object_prefix='FullRoute_',vehicle_world_offsets=dict(zip(vehicles,case['offsets']))) as frame:
+                    object_prefix='FullRoute_',vehicle_world_offsets=dict(zip(vehicles,case['offsets'])),
+                    gate_widths=case.get('gate_widths')) as frame:
                 objects=[]
                 for bar in frame.objects:
                     p=client.simGetObjectPose(bar.name).position
                     position=[p.x_val,p.y_val,p.z_val]
                     if not dist(position,bar.position)<=.025:
                         raise RuntimeError('gate pose mismatch '+bar.name)
-                    objects.append(dict(name=bar.name,position=position,scale=list(bar.scale)))
+                    entry=dict(name=bar.name,position=position,scale=list(bar.scale))
+                    if case.get('physical_gate_audit'):
+                        pose=client.simGetObjectPose(bar.name)
+                        entry.update(orientation=[getattr(pose.orientation,a+'_val') for a in 'wxyz'],
+                                     actor_scale=client.simGetObjectScale(bar.name).to_numpy_array().tolist(),
+                                     collision_body='static mesh, calibrated by swept contact')
+                    objects.append(entry)
                 write_json(folder/'gates.json',objects)
                 client.simPause(True)
                 for i,name in enumerate(vehicles):

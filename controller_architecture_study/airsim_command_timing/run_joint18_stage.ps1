@@ -3,7 +3,7 @@ param(
     [string]$Python = 'F:/Airsim/AirSim/PythonClient/.venv/Scripts/python.exe',
     [string]$ExistingBlocks = 'controller_architecture_study/results/central_turn_models_20261207_001/Blocks_audit',
     [switch]$Solo,
-    [ValidateSet('switchback','duel','transfer','recheck','pipeline','segments','window','jointpilot','jointcompare','jointreference','gatesidewind','routegust','dispatchduel','segmentlive')][string]$NextTrial,
+    [ValidateSet('switchback','duel','transfer','recheck','pipeline','segments','window','jointpilot','jointcompare','jointreference','gatesidewind','routegust','dispatchduel','segmentlive','collision')][string]$NextTrial,
     [switch]$Formal
 )
 $ErrorActionPreference = 'Stop'
@@ -35,7 +35,7 @@ if ($Formal) {
     if ($NextTrial -ne 'transfer') { throw 'Formal uses the validated transfer runtime.' }
     $action = 'formal'
 }
-if ($NextTrial -in @('recheck','pipeline','segments','window','jointpilot','jointcompare','jointreference','gatesidewind','routegust','dispatchduel')) {
+if ($NextTrial -in @('recheck','pipeline','segments','window','jointpilot','jointcompare','jointreference','gatesidewind','routegust','dispatchduel','collision')) {
     $action=$NextTrial
     $build='build_resources'
     $localBuild='arm_resources'
@@ -52,6 +52,9 @@ if ($NextTrial -eq 'routegust') {
 }
 if ($NextTrial -eq 'dispatchduel') {
     $mod='controller_architecture_study.airsim_command_timing.dispatch_duel'
+}
+if ($NextTrial -eq 'collision') {
+    $mod='controller_architecture_study.airsim_command_timing.collision_study'
 }
 if ($NextTrial -eq 'segmentlive') {
     $mod='controller_architecture_study.airsim_command_timing.run_segment_live'
@@ -91,6 +94,7 @@ if (-not (Test-Path -LiteralPath "$project/Blocks.uproject")) {
 Get-FileHash -LiteralPath "$project/Plugins/AirSim/Binaries/Win64/UE4Editor-AirSim.dll" |
     Format-List | Out-File -LiteralPath "$Output/blocks_dll.sha256.txt"
 $flags = ('"{0}/Blocks.uproject" /Game/FalconEmpty -game -unattended -RenderOffscreen -nosound -ResX=640 -ResY=400 -settings="{0}/diagnostic_settings.json"' -f $project)
+if ($NextTrial -eq 'collision') { $flags += ' -ForceLogFlush' }
 $editor = 'E:/epicGamesStrg/UE_4.27/Engine/Binaries/Win64/UE4Editor.exe'
 $sim = Start-Process -PassThru -WindowStyle Hidden -FilePath $editor -ArgumentList $flags
 $sim.Id | Add-Content -LiteralPath "$Output/blocks_processes.log"

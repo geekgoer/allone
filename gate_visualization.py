@@ -273,6 +273,7 @@ def spawn_gate_sequences(
     object_prefix: str = DEFAULT_OBJECT_PREFIX,
     clear_previous: bool = True,
     vehicle_world_offsets: Mapping[str, Iterable[float]] | None = None,
+    gate_widths: Mapping[str, Mapping[str, float]] | None = None,
 ) -> SpawnedGateScene:
     """Spawn independent visible gate groups for multiple vehicles.
 
@@ -306,17 +307,14 @@ def spawn_gate_sequences(
                 )
                 for gate in gates
             ]
-            scene = spawn_gate_sequence(
-                client,
-                world_gates,
-                width=width,
-                height=height,
-                thickness=thickness,
-                asset_name=asset_name,
-                object_prefix=f"{object_prefix}{safe_name}_",
-                clear_previous=False,
-            )
-            all_objects.extend(scene.objects)
+            overrides = (gate_widths or {}).get(vehicle_name, {})
+            groups = [([gate], overrides.get(str(gate.index), width)) for gate in world_gates] if overrides else [(world_gates, width)]
+            for group, group_width in groups:
+                scene = spawn_gate_sequence(
+                    client, group, width=group_width, height=height, thickness=thickness,
+                    asset_name=asset_name, object_prefix=f"{object_prefix}{safe_name}_", clear_previous=False,
+                )
+                all_objects.extend(scene.objects)
     except Exception:
         SpawnedGateScene(client, all_objects).destroy()
         raise
