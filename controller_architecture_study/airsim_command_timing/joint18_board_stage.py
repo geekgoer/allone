@@ -102,7 +102,7 @@ def nz(path):
     return [json.loads(s) for s in path.read_text(encoding='utf-8').splitlines()] if path.exists() else []
 
 
-def run_board(out, host, port):
+def run_board(out, host, port, capture_requests=capture, finish=None):
     import shlex
 
     def command(script):
@@ -141,12 +141,12 @@ def run_board(out, host, port):
                 if srv.poll() is not None or monotonic()>limit:
                     raise RuntimeError('board server failed to start: '+str(log))
                 sleep(.2)
-            capture(out, host, port)
+            capture_requests(out, host, port)
         finally:
             srv.stdin.close()
             if srv.poll() is None:
                 srv.wait(timeout=12)
-            summary(out)
+            (finish or summary)(out)
 
 
 def summary(out):

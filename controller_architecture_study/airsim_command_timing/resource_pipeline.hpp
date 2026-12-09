@@ -28,6 +28,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     require(!dispatch_audit || (joint && (dispatch_mode=="sigma" || dispatch_mode=="edf")),"invalid joint dispatcher");
     const bool patch=settings.count("gate_patch")!=0;
     const auto gate_patch=settings.value("gate_patch",Json::object());
+    const bool window_trace=settings.value("gate_guard_trace",false);
     require(!patch || policy=="edf","gate patch requires the fixed EDF dispatcher");
     require(policy=="edf" || policy=="fifo" || joint,"invalid ready policy");
     std::array<joint_policy::Pool,6> pools{};
@@ -225,6 +226,8 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                     w.log["position"]=w.input.position;
                     w.log["velocity"]=w.input.velocity;
                     w.log["quaternion"]=w.input.quaternion;
+                    if (window_trace && relative(w.release)>=17000*ms && relative(w.release)<=20200*ms)
+                        w.log["raw237"]=w.input.raw;
                     if (joint) w.weight=1.+describe(w.input).second*.180/.08;
                     {
                         std::unique_lock<std::mutex> lock(mutex);
@@ -240,6 +243,10 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                     if (!w.log.count("status") && now()>=w.cutoff) w.log["status"]="late_before_send";
                     if (!w.log.count("status")) {
                         auto u=f::native_rpc_command(f::prepare_live_command(w.output,calibration));
+                        if (window_trace) {
+                            w.log["dnn_output"]=w.output;
+                            w.log["command_rates_throttle"]={u.roll_rate,u.pitch_rate,u.yaw_rate,u.throttle};
+                        }
                         w.log["command_send_ns"]=relative(now());
                         bool accepted=false, unknown=false;
                         try {
