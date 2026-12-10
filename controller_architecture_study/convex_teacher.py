@@ -104,6 +104,9 @@ class ConvexTeacher:
     def reset(self):
         self.records = []
 
+    def _problem(self, q, upper, state, references):
+        return self.solver, self.hessian, self.constraints, q, self.lower, upper, {}
+
     def query(self, state, references):
         started = time.perf_counter()
         c, n = self.settings, self.settings.horizon
@@ -122,15 +125,16 @@ class ConvexTeacher:
         upper[-3*n:] = radius-p+free_position
         if not np.isfinite(q).all() or not np.isfinite(upper[-6*n:]).all():
             raise ValueError("nonfinite QP input")
-        self.solver.update(q=q, l=self.lower, u=upper)
+        solver, hessian, constraints, q, lower, upper, extra = self._problem(q, upper, state, references)
+        solver.update(q=q, l=lower, u=upper)
         # All label/live queries have the same start, regardless of query order.
-        self.solver.warm_start(x=np.zeros(6*n), y=np.zeros(self.constraints.shape[0]))
-        result = self.solver.solve(raise_error=False)
+        solver.warm_start(x=np.zeros(len(q)), y=np.zeros(constraints.shape[0]))
+        result = solver.solve(raise_error=False)
         if result.info.status_val != 1 or result.x is None or not np.isfinite(result.x).all():
             raise RuntimeError(f"QP did not solve: {result.info.status}")
-        evaluated = self.constraints@result.x
-        violation = float(max(0., np.max(self.lower-evaluated), np.max(evaluated-upper)))
-        stationarity = float(np.max(abs(self.hessian@result.x+q+self.constraints.T@result.y)))
+        evaluated = constraints@result.x
+        violation = float(max(0., np.max(lower-evaluated), np.max(evaluated-upper)))
+        stationarity = float(np.max(abs(hessian@result.x+q+constraints.T@result.y)))
         if violation > 2e-4 or stationarity > 2e-4*max(1., np.max(abs(q))):
             raise RuntimeError(f"QP residual too large: primal={violation}, dual={stationarity}")
         acceleration = result.x[:3]
@@ -146,10 +150,11 @@ class ConvexTeacher:
             raise RuntimeError("invalid physical allocation")
         return control.astype(np.float32), {"iterations": result.info.iter, "constraint_violation": violation,
             "stationarity": stationarity, "stationarity_scaled": stationarity/max(1., np.max(abs(q))),
-            "max_slack": float(max(0., np.max(result.x[3*n:]))),
+            "max_slack": float(max(0., np.max(result.x[3*n:6*n]))),
             "acceleration_bound_active": bool(np.any(abs(result.x[:3*n]) >= np.tile(c.acceleration_limit, n)-1e-4)),
             "tilt_bound_active": bool(np.any(abs(evaluated[6*n:14*n]-upper[6*n:14*n]) <= 1e-4)),
-            "first_acceleration": acceleration.copy(), "solve_ms": (time.perf_counter()-started)*1000}
+            "first_acceleration": acceleration.copy(), "solve_ms": (time.perf_counter()-started)*1000,
+            **(extra | {"gate_slack": result.x[6*n:].tolist()} if extra else {})}
 
     def solve(self, state, references):
         action, diagnostics = self.query(state, references)

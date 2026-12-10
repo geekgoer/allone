@@ -102,12 +102,12 @@ def nz(path):
     return [json.loads(s) for s in path.read_text(encoding='utf-8').splitlines()] if path.exists() else []
 
 
-def run_board(out, host, port, capture_requests=capture, finish=None):
+def run_board(out, host, port, capture_requests=capture, finish=None, ssh_options=()):
     import shlex
 
     def command(script):
         board = shlex.join(['ssh', '-o', 'BatchMode=yes', 'axu3egb', script])
-        return ['ssh', '-o', 'BatchMode=yes', 'vitis-vm', board]
+        return ['ssh', '-o', 'BatchMode=yes', *ssh_options, 'vitis-vm', board]
 
     def remote(script):
         return subprocess.check_output(command(script), text=True)
