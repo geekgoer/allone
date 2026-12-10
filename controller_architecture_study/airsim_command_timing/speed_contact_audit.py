@@ -52,7 +52,8 @@ def check_gate_geometry(folder,case):
     for i,v in enumerate(VEHICLES):
         for g in gates(case,i):
             world=Gate(g.index,g.center+case['offsets'][i],g.orientation)
-            for side,center,scale in _gate_parts(world,case['width_m'],case['height_m'],case['bar_m']):
+            width=case.get('gate_widths',{}).get(v,{}).get(str(g.index),case['width_m'])
+            for side,center,scale in _gate_parts(world,width,case['height_m'],case['bar_m']):
                 r=actual[f'FullRoute_{v}_{g.index}_{side}']
                 pose_errors.append(float(np.linalg.norm(r['position']-center)))
                 scale_errors.append(float(max(abs(2*np.array(r['actor_scale'])-scale))))
@@ -67,7 +68,8 @@ def measure(folder,trial,design):
     tick=folder/'result.json'
     verdict=dict(id=trial['id'],arm=trial['arm'],contact=None,finished=False,endpoint='未知',
                  wind=wind_check(folder,trial['wind']),present=folder.is_dir())
-    if not tick.is_file() or not (folder/'tracks.json').is_file():
+    required=('result.json','tracks.json','gates.json','config.json','contact.json','adoption_audit.json')
+    if not all((folder/f).is_file() for f in required):
         verdict['reason']=read(folder/'failure.json')['error'] if (folder/'failure.json').exists() else 'no complete flight journal'
         return verdict
     cfg=read(folder/'config.json')
@@ -165,17 +167,29 @@ def commands(folder,v,origin,lo,hi):
     return records
 
 
-def witness(out,design,flight,pairs,route):
+def contact_detail(folder,hit):
+    key=f"FALCON_CONTACT_DETAIL {hit['vehicle']} {hit['sim_ns']} {hit['object_name']} "
+    for line in (folder/'contact.log').read_text(encoding='utf-8',errors='replace').splitlines():
+        if key not in line:continue
+        body,bar,*fields=line.split(key,1)[1].split()
+        x=[float(y) for y in fields]
+        return dict(body_component=body,bar_component=bar,quaternion=x[:4],impact_point=x[4:7],normal=x[7:10],
+                    depth=x[10],body_origin_cm=x[11:14],body_half_extents_cm=x[14:17],body_scale=x[17:20])
+    return None
+
+
+def witness(out,design,flight,pairs,route,target=None):
     own=[r for r in pairs if r['route']==route and r['speed']=='5.0']
-    available=[r for r in own if all((out/r[k]/'result.json').exists() for k in 'AC')]
+    available=[r for r in own if all(flight[r[k]].get('branches') for k in 'AC')]
     if not available:return None
     p=next((r for r in available if flight[r['A']]['contact']!=flight[r['C']]['contact']),available[0])
     case=design['routes'][route]['5.0']['case']
     hit=next((flight[p[k]]['first'] for k in 'AC' if flight[p[k]]['contact']),None)
-    v=hit['vehicle'] if hit else 'Drone2'
-    g=int(hit['object_name'].split('_')[2]) if hit else p['wind']['gate']
+    v=target['vehicle'] if target else hit['vehicle'] if hit else 'Drone2'
+    g=target['gate'] if target else int(hit['object_name'].split('_')[2]) if hit else p['wind']['gate']
     plane=VEHICLES.index(v); gate=list(gates(case,plane))[g-1]
-    basis=rotation(gate.orientation).T; series={}; window={}; choices={}; install=None
+    width=case.get('gate_widths',{}).get(v,{}).get(str(g),case['width_m'])
+    basis=rotation(gate.orientation).T; series={}; window={}; contact_pose={}; choices={}; install=None
     for arm in 'AC':
         folder=out/p[arm]; raw=read(folder/'result.json'); origin=raw['server_origin_ns']
         tr=[r for r in read(folder/'tracks.json')[v] if r['host_ns']>=origin]
@@ -184,8 +198,15 @@ def witness(out,design,flight,pairs,route):
         active=np.flatnonzero((coord[:,0]>=-3)&(coord[:,0]<=1.4))
         if not len(active):return None
         first=active[0];last=active[-1]
-        if flight[p[arm]]['contact']:last=min(last,max(first,np.searchsorted(hs,flight[p[arm]]['first']['t_ms']*1e6)))
-        adopt=commands(folder,v,origin,hs[first],hs[last])
+        if flight[p[arm]]['contact']:
+            cutoff=flight[p[arm]]['first']['t_ms']*1e6
+            last=min(last,int(np.searchsorted(hs,cutoff,side='left'))-1)
+        if last<first:return None
+        through_gate=np.flatnonzero(coord[:last+1,0]>=0)
+        end_ms=hs[through_gate[0]] if len(through_gate) else hs[last]
+        if flight[p[arm]]['first']:end_ms=min(end_ms,round(flight[p[arm]]['first']['t_ms']*1e6))
+        adopted=commands(folder,v,origin,0,hs[-1])
+        adopt=[r for r in adopted if hs[first]<=r['adopted_ns']-origin<=hs[last]]
         for c in adopt:
             c['gate_cm']=[float(np.interp(c['t_ms']*1e6,hs,coord[:,i])*100) for i in range(3)]
         nearest={}
@@ -195,16 +216,25 @@ def witness(out,design,flight,pairs,route):
                 ix=ids[0];f=(target-coord[ix,0])/(coord[ix+1,0]-coord[ix,0])
                 xy=coord[ix]+f*(coord[ix+1]-coord[ix])
                 q=np.array(tr[ix]['quaternion']); support=abs(basis@rotation(q))@np.array([.490847,.490847,.146496])
-                nearest[str(target)]=dict(t_ms=float((hs[ix]+f*(hs[ix+1]-hs[ix]))/1e6),side_cm=float(xy[1]*100),
-                    side_room_cm=float(((case['width_m']-case['bar_m'])/2-abs(xy[1])-support[1])*100),
+                t_ms=float((hs[ix]+f*(hs[ix+1]-hs[ix]))/1e6)
+                last_command=next((r for r in reversed(adopted) if r['t_ms']<=t_ms),None)
+                nearest[str(target)]=dict(t_ms=t_ms,side_cm=float(xy[1]*100),
+                    side_room_cm=float(((width-case['bar_m'])/2-abs(xy[1])-support[1])*100),
+                    last_command=last_command,command_age_ms=t_ms-last_command['t_ms'] if last_command else None,
                     velocity_mps=(basis@np.array(tr[ix]['velocity'])).tolist(),quaternion=q.tolist())
         segment=[dict(gate_cm=(coord[i]*100).tolist(),q=tr[i]['quaternion'],t_ms=float(hs[i]/1e6)) for i in range(first,last+1)]
-        if hit and flight[p[arm]]['first']:
-            point=(np.array(flight[p[arm]]['first']['position'])-gate.center)@basis.T*100
-            window[arm]=point.tolist()
+        first_hit=flight[p[arm]]['first']
+        if first_hit and first_hit['vehicle']==v and int(first_hit['object_name'].split('_')[2])==g:
+            detail=contact_detail(folder,first_hit)
+            center=(np.array(first_hit['position'])-gate.center)@basis.T*100
+            if detail:
+                point=(np.array(detail['impact_point'])-gate.center)@basis.T*100
+                window[arm]=point.tolist()
+            contact_pose[arm]=dict(center_cm=center.tolist(),detail=detail)
         latest=next((row for row in reversed(adopt) if row['gate_cm'][0]<0),None)
-        series[arm]=dict(track=segment,near=nearest,adopt=adopt,last_before_gate=latest)
-        received={r['tag']:r for r in commands(folder,v,origin,0,hs[-1])}
+        series[arm]=dict(track=segment,near=nearest,adopt=adopt,last_before_gate=latest,
+                         adopted_last_0p8s=[r for r in adopted if end_ms/1e6-.8e3<=r['t_ms']<=end_ms/1e6])
+        received={r['tag']:r for r in adopted}
         if arm=='C':
             shift=next((r['joint_decision'] for r in raw['requests'] if r['vehicle']==v and
                         r.get('joint_decision',{}).get('status')=='installed' and r['release_ns']<=hs[last]),None)
@@ -218,8 +248,8 @@ def witness(out,design,flight,pairs,route):
     diff=next((t for t in sorted(choices['A'].keys()|choices['C'].keys())
                if choices['A'].get(t,{}).get('model')!=choices['C'].get(t,{}).get('model')),None)
     first=dict(release_ms=diff,**{k:choices[k].get(diff) for k in 'AC'}) if diff is not None else None
-    return dict(pair=p['pair'],route=route,vehicle=v,gate=g,geom=dict(width=case['width_m'],bar=case['bar_m'],
-                center=gate.center.tolist(),rotation=basis.tolist()),arms=series,contact_xy=window,
+    return dict(pair=p['pair'],route=route,vehicle=v,gate=g,geom=dict(width=width,bar=case['bar_m'],
+                center=gate.center.tolist(),rotation=basis.tolist()),arms=series,contact_xy=window,contact_pose=contact_pose,
                 first_different_release=first,first_C_installation=install)
 
 

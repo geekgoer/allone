@@ -27,7 +27,7 @@ GEOMETRY={
 }
 
 
-def lane(shape, shift, speed):
+def lane(shape, shift, speed, geometry=None):
     segments=[]
     def add(a,b,y,v,c3=0.,c4=0.):
         if b>a:
@@ -36,7 +36,7 @@ def lane(shape, shift, speed):
                                  coefficients=(np.asarray(coeff)*speed**np.arange(6)).tolist()))
     x=y=m=0.
     zones=[]
-    for start,span,slope in GEOMETRY[shape]:
+    for start,span,slope in (GEOMETRY[shape] if geometry is None else geometry):
         start+=shift
         add(x,start,y,m)
         y+=(start-x)*m
@@ -54,9 +54,9 @@ def lane(shape, shift, speed):
     return dict(duration=LENGTH/speed+3,segments=segments),zones,refs,spans
 
 
-def make_case(shape,speed,old):
+def make_case(shape,speed,old,geometry=None):
     end=round(1000*LENGTH/speed)
-    routes=[lane(shape,k,speed) for k in (-4.,0.,4.5)]
+    routes=[lane(shape,k,speed,geometry) for k in (-4.,0.,4.5)]
     case={k:old['case'][k] for k in ('width_m','height_m','bar_m','body_plus_margin_m','offsets')}
     case.update(layouts=[x[0] for x in routes],bends=[(np.array(x[1])/speed).tolist() for x in routes],
                 gate_times=[(np.array(x[2])/speed).tolist() for x in routes],score_spans_m=[x[3] for x in routes],
@@ -69,14 +69,20 @@ def min_bar_gap(case,i,gate):
     # A lower bound on separation along the gate box axes, with the same
     # padded body envelope used in the previous contact sweep.
     layout=case['layouts'][i]; speed=case['speed_mps']; basis=rotation(gate.orientation).T
-    w,h,b=map(case.__getitem__,('width_m','height_m','bar_m'))
+    w=case.get('gate_widths',{}).get(VEHICLES[i],{}).get(str(gate.index),case['width_m'])
+    h,b=map(case.__getitem__,('height_m','bar_m'))
     centers=np.array([[0,-w/2,0],[0,w/2,0],[0,0,-h/2],[0,0,h/2]])
     edges=np.array([[b,b,h],[b,b,h],[b,w,b],[b,w,b]])/2
     gaps=[]
-    for x in np.linspace(gate.center[0]-2.,gate.center[0]+2.,401):
-        p=reference(layout,x/speed); acc=reference(layout,x/speed,2)
-        roll=np.arctan2(acc[1],9.80665)
-        support=abs(basis@rotation([np.cos(roll/2),np.sin(roll/2),0.,0.]))@BODY
+    window=native_window(layout) if case.get('severity') else None
+    for x in np.linspace(gate.center[0]-2.,gate.center[0]+2.,201 if window else 401):
+        p=reference(layout,x/speed)
+        if window:
+            q=window.window(x/speed,horizon=1,include_body_rates=False)[0].orientation
+        else:
+            roll=np.arctan2(reference(layout,x/speed,2)[1],9.80665)
+            q=[np.cos(roll/2),np.sin(roll/2),0.,0.]
+        support=abs(basis@rotation(q))@BODY
         rel=basis@(p-gate.center)-centers
         gaps.append(np.max(abs(rel)-edges-support-.043,axis=1))
     return dict(zip(('left','right','top','bottom'),np.min(gaps,axis=0).tolist()))

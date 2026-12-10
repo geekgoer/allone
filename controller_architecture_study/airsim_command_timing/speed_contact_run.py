@@ -66,14 +66,15 @@ def study(out,args):
     if not client.ping():raise RuntimeError('private Blocks instance unavailable')
     log=out/'engine_contact.log'
     calibration=out/'contact_calibration'
-    if not (calibration/TECHNICAL_LOG).exists():
+    if not args.bend_severity and not (calibration/TECHNICAL_LOG).exists():
         calibration.mkdir(exist_ok=True)
         offset=log.stat().st_size
         good=technical(client,calibration,design['routes']['development']['5.0']['case'],log)
         with log.open('rb') as source:
             source.seek(offset); (calibration/'calibration.log').write_bytes(source.read())
         if not good:raise RuntimeError('positive/negative contact calibration failed')
-    if not read(calibration/TECHNICAL_LOG)['passed']:raise RuntimeError('contact calibration failed')
+    if not args.bend_severity and not read(calibration/TECHNICAL_LOG)['passed']:
+        raise RuntimeError('contact calibration failed')
 
     def execute(name,case,arm,setup,wind,jobs,budget):
         original=out/name; path=original
@@ -114,6 +115,11 @@ def study(out,args):
             if any(x in message for x in ('No route to host','Connection timed out','Connection refused','Connection reset')):
                 raise ConnectionError(f'Board unavailable at {path}')
         return result
+
+    if args.bend_severity:
+        from .bend_severity_run import run
+        run(out,design,client,log,execute,args.binary)
+        return
 
     target=out/'formal_freeze.json'
     if target.exists():
@@ -179,5 +185,6 @@ if __name__=='__main__':
     p.add_argument('--jump',default='vitis-vm');p.add_argument('--board',default='axu3egb')
     p.add_argument('--remote-dir',default='/home/root/tcs_dnn_actions_20261201_001/validated')
     p.add_argument('--retry-technical',action='store_true')
+    p.add_argument('--bend-severity',action='store_true')
     a=p.parse_args()
     study(a.out,a)
