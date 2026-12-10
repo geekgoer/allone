@@ -24,9 +24,10 @@ COLORS={'A':'#27668C','C':'#AC492E'}
 
 def physical_details(folder,case,result):
     raw=read(folder/'result.json'); tracks=read(folder/'tracks.json')
+    vehicles=case.get('vehicles',VEHICLES)
     origin=raw['server_origin_ns']; stamp=result['first']['sim_ns'] if result['first'] else float('inf')
     sectors=[]
-    for i,v in enumerate(VEHICLES):
+    for i,v in enumerate(vehicles):
         lane=[r for r in tracks[v] if r['host_ns']>=origin and r['sim_ns']<stamp]
         layout=case['layouts'][i]
         for g,t in zip(gates(case,i),case['gate_times'][i]):
@@ -42,7 +43,7 @@ def physical_details(folder,case,result):
                 net_cm=100*(min((width-case['bar_m'])/2-abs(crossing.lateral_offset),
                         (case['height_m']-case['bar_m'])/2-abs(crossing.vertical_offset))-case['body_plus_margin_m']) if crossing else None))
     last={}; first={}; observed={}
-    for v in VEHICLES:
+    for v in vehicles:
         seen=adoption(folder,v)
         observed.update(seen)
         applied=sorted((r for r in raw['requests'] if r['vehicle']==v and r['tag'] in seen),

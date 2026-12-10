@@ -14,22 +14,35 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         std::uint64_t tag=0;
         int model=0, cost=0, service=0, service_cap=6000;
         double weight=1.;
-        std::array<ReadyLog,3> dispatch_jobs{};
+        std::vector<ReadyLog> dispatch_jobs;
         Ns dispatch_choice=0, dispatch_start=0;
         int dispatch_count=0;
         bool computed=false, optional=false, active=true;
     };
     const auto& settings=cfg.at("joint18");
     const auto& costs=settings.at("costs");
+    const bool restricted=settings.count("allowed_models")!=0;
+    std::array<bool,19> allowed{};
+    if (restricted) {
+        for (int id:settings.at("allowed_models")) {
+            require(id>=1 && id<=18 && !allowed[id],"invalid permitted model");
+            allowed[id]=true;
+        }
+        require(std::count(allowed.begin(),allowed.end(),true)==10 && allowed[8],"invalid ten-model menu");
+    } else std::fill(allowed.begin()+1,allowed.end(),true);
+    const int normalizer_id=restricted ? 8 : 5;
+    const int local_window_us=restricted ? settings.at("local_service_us").get<int>() : 6000;
+    require(local_window_us>0 && local_window_us<55000,"invalid local service window");
     const auto policy=settings.value("ready_policy",std::string("edf"));
     const bool joint=policy=="joint18_v1";
-    const bool dispatch_audit=settings.count("joint_dispatch")!=0;
-    const auto dispatch_mode=settings.value("joint_dispatch",std::string("sigma"));
-    require(!dispatch_audit || (joint && (dispatch_mode=="sigma" || dispatch_mode=="edf")),"invalid joint dispatcher");
+    const bool dispatch_audit=restricted || settings.count("joint_dispatch")!=0;
+    const auto dispatch_mode=settings.value("joint_dispatch",std::string(restricted && !joint ? "edf" : "sigma"));
+    require(!dispatch_audit || (joint && dispatch_mode=="sigma") || ((joint || restricted) && dispatch_mode=="edf"),
+            "invalid joint dispatcher");
     const bool patch=settings.count("gate_patch")!=0;
     const auto gate_patch=settings.value("gate_patch",Json::object());
     const bool window_trace=settings.value("gate_guard_trace",false);
-    require(!patch || policy=="edf","gate patch requires the fixed EDF dispatcher");
+    require(!patch || (policy=="edf" && !restricted),"gate patch requires the original EDF dispatcher");
     require(policy=="edf" || policy=="fifo" || joint,"invalid ready policy");
     std::array<joint_policy::Pool,6> pools{};
     std::vector<f::Trajectory> guides;
@@ -41,14 +54,14 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         int group=0;
         for (const std::string phase:{"straight","entry","exit"}) for (const std::string trend:{"other","outward"}) {
             const auto& errors=settings.at("phase_mse").at(phase+"/"+trend);
-            for (int m=1;m<=18;++m) {
+            for (int m=1;m<=18;++m) if (allowed[m]) {
                 const auto key=std::to_string(m);
                 auto& p=pools[group][m-1];
                 p={m,costs.at(key).at("api_us").get<int>(),costs.at(key).at("service_us").get<int>()+80,
                    errors.at(key).get<double>()};
                 require(p.api>0 && p.service>=p.api && std::isfinite(p.mse) && p.mse>=0.,"invalid joint model");
             }
-            require(pools[group++][4].mse>0.,"invalid joint normalizer");
+            require(pools[group++][normalizer_id-1].mse>0.,"invalid joint normalizer");
         }
         require(settings.at("bends").size()==guides.size(),"missing route bends");
     }
@@ -58,11 +71,12 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     const auto& table=cfg.at("jobs");
     const auto speed_study=cfg.value("speed_study",false);
     const auto route_finish=cfg.value("route_finish_ms",24000)*ms;
-    const std::array<std::string,3> names{{"Drone1","Drone2","Drone3"}};
-    require(layouts.size()>=1 && layouts.size()<=3 && table.size()>0 &&
+    require(layouts.size()>=1 && layouts.size()<=(restricted ? 48 : 3) && table.size()>0 &&
             (speed_study ? route_finish>=16000*ms && route_finish<=24000*ms && horizon==route_finish+540*ms
                          : horizon==24000*ms),"invalid pipeline route");
-    std::array<double,3> forward{{1.6,1.6,1.6}}, start_x{{0.,0.,0.}}, finish_x{};
+    std::vector<std::string> names;
+    for (std::size_t i=0;i<layouts.size();++i) names.push_back("Drone"+std::to_string(i+1));
+    std::vector<double> forward(names.size(),1.6),start_x(names.size()),finish_x(names.size());
     if (speed_study) for (std::size_t i=0;i<layouts.size();++i) {
         const auto guide=f::Trajectory::from_layout(layouts.at(i));
         const auto initial=guide.evaluate(0.);
@@ -72,12 +86,12 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     }
     const auto calibration=f::Calibration::from_json(spec.at("calibration"));
     const auto clock=calibrate(main_rpc);
-    std::array<std::unique_ptr<rpc::client>,3> links;
+    std::vector<std::unique_ptr<rpc::client>> links(names.size());
     for (std::size_t i=0;i<layouts.size();++i) {
         links[i].reset(new rpc::client(host,std::uint16_t(port)));
         links[i]->set_timeout(5);
     }
-    const auto origin=now()+150*ms;
+    const Ns origin=now()+(restricted ? 250+10*Ns(names.size()) : 150)*ms;
     for (std::size_t i=0;i<layouts.size();++i)
         require(main_rpc.call("falconFeatureInitialize",names[i],layouts[i].dump(),
             std::uint64_t(clock.server_cutoff(origin)),0.).as<bool>(),"pipeline initialization failed");
@@ -85,7 +99,9 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         std::cout<<Json{{"route_origin_ns",clock.server_cutoff(origin)}}.dump()<<std::endl;
     const auto relative=[&](Ns t){return t-origin;};
     std::vector<Work> jobs(table.size());
-    std::array<std::vector<unsigned>,3> per_plane;
+    std::vector<std::vector<unsigned>> per_plane(names.size());
+    std::vector<std::vector<unsigned>> neighbors(jobs.size());
+    std::vector<int> reserved_service(jobs.size());
     Ns required=0;
     for (std::size_t i=0;i<table.size();++i) {
         const auto& row=table[i];
@@ -93,8 +109,10 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         const auto plane=std::size_t(std::find(names.begin(),names.end(),row.at("vehicle").get<std::string>())-names.begin());
         require(plane<layouts.size(),"invalid pipeline owner");
         w.model=row.at("model");
+        require(w.model>=1 && w.model<=18 && allowed[w.model],"unpermitted pipeline model");
         w.cost=costs.at(std::to_string(w.model)).at("api_us");
-        w.service=(joint || patch) ? pools[0].at(w.model-1).service : w.cost;
+        w.service=(joint || patch) ? pools[0].at(w.model-1).service :
+            restricted ? costs.at(std::to_string(w.model)).at("service_us").get<int>()+80 : w.cost;
         w.optional=row.value("optional",false);
         require(joint || patch || !w.optional,"optional releases require adaptation");
         w.active=!w.optional;
@@ -111,10 +129,9 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         w.log["release_ns"]=relative(w.release);
         w.log["worker"]=plane;
     }
-    if (joint || patch) {
+    if (joint || patch || restricted) {
         // Jobs can occupy the device only between release and cutoff. Bound
         // interference using reservations even when peers have no fresh state.
-        std::vector<std::vector<unsigned>> neighbors(jobs.size());
         for (unsigned i=0;i<jobs.size();++i) {
             if (i) require(jobs[i-1].release<=jobs[i].release,"unordered joint grid");
             for (unsigned k=i;k>0 && jobs[i].release-jobs[k-1].release<55*ms;--k) {
@@ -122,7 +139,13 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                 neighbors[k-1].push_back(i);
             }
         }
-        for (unsigned i=0;i<jobs.size();++i) {
+        if (restricted) for (unsigned i=0;i<jobs.size();++i) {
+            std::sort(neighbors[i].begin(),neighbors[i].end());
+            neighbors[i].insert(std::lower_bound(neighbors[i].begin(),neighbors[i].end(),i),i);
+            for (const auto k:neighbors[i]) if (jobs[k].active) reserved_service[i]+=jobs[k].service;
+            require(reserved_service[i]<=local_window_us,"baseline exceeds overlapping service window");
+        }
+        else for (unsigned i=0;i<jobs.size();++i) {
             const int share=6000/int(1+neighbors[i].size());
             jobs[i].service_cap=std::min(jobs[i].service_cap,share);
             for (auto k:neighbors[i]) jobs[k].service_cap=std::min(jobs[k].service_cap,share);
@@ -130,7 +153,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         if (joint) for (const auto& lane:per_plane) for (unsigned k=0;k<lane.size();++k) {
             auto& w=jobs[lane[k]];
             require(w.optional==bool(k%2) && (!k || w.release-jobs[lane[k-1]].release==90*ms)
-                    && w.service<=w.service_cap,"invalid joint reservation grid");
+                    && (restricted || w.service<=w.service_cap),"invalid joint reservation grid");
         }
         if (patch) {
             unsigned optional=0, matches=0;
@@ -158,7 +181,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     require(required<=budget,"pipeline table exceeds device reservation");
     std::mutex mutex;
     std::condition_variable cv;
-    std::array<Work*,3> ready{};
+    std::vector<Work*> ready(names.size());
     Ns spent=0;
     std::size_t completed=0;
     bool aborted=false;
@@ -356,12 +379,25 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                                         const auto& base=pool[end.model-1];
                                         joint_policy::Choice pick;
                                         const char* outcome="no_feasible_change";
-                                        int room=0;
+                                        int room=0, end_room=end.service_cap, mid_room=mid.service_cap;
+                                        int shared_room=std::numeric_limits<int>::max();
                                         {
                                             std::lock_guard<std::mutex> lock(mutex);
                                             room=int(budget-required+end.cost);
-                                            pick=joint_policy::choose(pool,pool[4].mse,state.second,price,
-                                                room,end.service_cap,mid.service_cap);
+                                            if (restricted) {
+                                                const auto& e=neighbors[lane[k+2]];
+                                                const auto& m=neighbors[lane[k+1]];
+                                                end_room=mid_room=local_window_us;
+                                                for (auto x:e) {
+                                                    const int headroom=local_window_us-reserved_service[x]+end.service;
+                                                    end_room=std::min(end_room,headroom);
+                                                    if (std::binary_search(m.begin(),m.end(),x)) shared_room=std::min(shared_room,headroom);
+                                                }
+                                                for (auto x:m) if (!std::binary_search(e.begin(),e.end(),x))
+                                                    mid_room=std::min(mid_room,local_window_us-reserved_service[x]);
+                                            }
+                                            pick=joint_policy::choose(pool,pool[normalizer_id-1].mse,state.second,price,
+                                                room,end_room,mid_room,shared_room);
                                             const auto commit=now();
                                             if (aborted || clock.latest(s.stamp)>commit || commit-clock.earliest(s.stamp)>freshness ||
                                                 commit+ms>=mid.release || end.release+55*ms>clock.earliest(s.adopted)+250*ms)
@@ -369,6 +405,10 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                                             else if (pick.calls && (pick.calls==2 || pick.id!=base.id)) {
                                                 const auto& m=pool[pick.id-1];
                                                 required+=pick.cost-end.cost;
+                                                if (restricted) {
+                                                    for (auto x:neighbors[lane[k+2]]) reserved_service[x]+=m.service-end.service;
+                                                    if (pick.calls==2) for (auto x:neighbors[lane[k+1]]) reserved_service[x]+=m.service;
+                                                }
                                                 end.model=m.id; end.cost=m.api; end.service=m.service;
                                                 if (pick.calls==2) {
                                                     mid.active=true; mid.model=m.id; mid.cost=m.api; mid.service=m.service;
@@ -385,7 +425,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                                             {"calls",pick.calls},{"model",pick.id},{"status",outcome},{"mid_tag",mid.tag},
                                             {"end_tag",end.tag},{"decision_us",(now()-started)/1000}};
                                         if (dispatch_audit) w.log["joint_inputs"]={{"room_us",room},
-                                            {"end_service_us",end.service_cap},{"mid_service_us",mid.service_cap}};
+                                            {"end_service_us",end_room},{"mid_service_us",mid_room},{"shared_service_us",shared_room}};
                                     }
                                     break;
                                 }
@@ -424,7 +464,23 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             int count=0;
             Ns decision_start=0;
             std::uint64_t edf_tag=0;
-            if (joint) {
+            if (restricted) {
+                std::vector<joint_policy::Ready> full;
+                full.reserve(ready.size());
+                for (std::size_t owner=0;owner<ready.size();++owner) if (ready[owner]) {
+                    const auto& job=*ready[owner];
+                    full.push_back({int(owner),job.service,job.cutoff/1000,job.ready/1000,job.weight});
+                }
+                count=int(full.size());
+                edf_tag=(*next)->tag;
+                decision_start=now();
+                if (joint && dispatch_mode=="sigma" && count>1)
+                    next=&ready[joint_policy::dispatch_bounded(full,decision_start/1000)];
+                if (count>1) for (const auto& r:full) {
+                    const auto& job=*ready[r.owner];
+                    (*next)->dispatch_jobs.push_back({job.tag,job.cutoff,job.ready,r});
+                }
+            } else if (joint) {
                 for (int owner=0;owner<3;++owner) if (ready[owner]) {
                     const auto& job=*ready[owner];
                     group[count]={owner,job.service,job.cutoff/1000,job.ready/1000,job.weight};
@@ -443,7 +499,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             *next=nullptr;
             lock.unlock();
             w.log["dispatch_ns"]=relative(now());
-            if (joint) {
+            if (joint || restricted) {
                 w.log["ready_count"]=count;
                 w.log["edf_first_tag"]=edf_tag;
             }
@@ -452,7 +508,8 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                 if (count>1) {
                     w.dispatch_start=decision_start;
                     w.dispatch_count=count;
-                    for (int i=0;i<count;++i) w.dispatch_jobs[i]={tags[i],cutoffs[i],readiness[i],group[i]};
+                    if (!restricted) for (int i=0;i<count;++i)
+                        w.dispatch_jobs.push_back({tags[i],cutoffs[i],readiness[i],group[i]});
                 }
             }
             if (now()+(joint ? 6 : 5)*ms+w.service*1000>=w.cutoff || spent+w.cost>budget)
@@ -463,6 +520,12 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                 w.log["dpu_done_ns"]=relative(now());
                 const Ns use=result.run_end_us-result.run_start_us;
                 w.log["dpu_run_us"]=use;
+                if (restricted && use>0) {
+                    const auto api_end=w.log.at("dpu_done_ns").get<Ns>()-Ns(result.end_us-result.run_end_us)*1000;
+                    w.log["dpu_api_start_ns"]=api_end-use*1000;
+                    w.log["dpu_api_end_ns"]=api_end;
+                    w.log["ps_dpu_service_us"]=result.end_us-result.start_us;
+                }
                 w.log["inferred_model"]=w.model;
                 if (speed_study) w.log["saturated_input_channels"]=result.rejected_channels;
                 spent+=use;

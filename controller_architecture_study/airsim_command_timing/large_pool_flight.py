@@ -1,0 +1,233 @@
+"""Freeze and run centralized ten-model AirSim flights with the real Zynq DPU."""
+import argparse
+from bisect import bisect_right
+from copy import deepcopy
+from pathlib import Path
+
+import numpy as np
+
+from .bend_severity_plan import build
+from .capacity_study import union
+from .collision_study import contact_journal
+from .fullroute_plan import gates, reference, write_json
+from .joint18_catalog import RESULTS
+from .large_pool_profile import MODELS
+from .run_fullroute import fly, read
+from .run_single_period_contrast import digest
+from .speed_ac_study import flight_score, table
+
+
+SOURCE=RESULTS/'central_bend_severity_20261210_001/design_freeze.json'
+SERVICE_US=25000  # 55 ms release deadline minus 24 ms input and 6 ms delivery allowance.
+
+
+def scene(n,shape,level,direction,seed,spread=False,narrow=False):
+    base=read(SOURCE)
+    old=base['development'][next(iter(base['development']))]
+    triple=build(shape,level,direction,dict(case=old))
+    variants=[build(shape,level+x,direction,dict(case=old)) for x in (0.,-.45,.35)] if spread else [triple]
+    c=deepcopy(triple)
+    keys=('layouts','bends','gate_times','score_spans_m')
+    for k in keys:c[k]=[variants[(i//3+i)%len(variants)][k][i%3] for i in range(n)]
+    c['vehicles']=[f'Drone{i+1}' for i in range(n)]
+    c['offsets']=[[0.,-66.+12*i,0.] for i in range(n)]
+    c['initial_phase_ms']=[(90*i//n+seed*3)%90 for i in range(n)]
+    c['initial_offsets']=[[direction*(base['initial'][i%3][0]+(seed%3-1)*.015),
+                           direction*(base['initial'][i%3][1]+(seed%3-1)*.025)] for i in range(n)]
+    c['physical_gate_audit']=True
+    if narrow:c['gate_widths']={v:{'3':1.55} for v in c['vehicles']}
+    return c
+
+
+def settings(c,profile,adaptive,dispatch='sigma'):
+    cfg=dict(allowed_models=list(MODELS),local_service_us=SERVICE_US,costs=profile['costs'],
+             ready_policy='joint18_v1' if adaptive else 'edf',joint_dispatch=dispatch if adaptive else 'edf')
+    if adaptive:cfg.update(phase_mse=profile['phase_mse'],price_per_100us=profile['price_per_100us'],bends=c['bends'])
+    return cfg
+
+
+def safe_budget(c,rows,p):
+    # A common explicit 70% time envelope. Instantaneous service and command deadlines still govern admission.
+    us=700*c['route_finish_ms']
+    active=[r for r in rows if not r.get('optional')]
+    t=np.array([r['release_ms'] for r in active]); rsv=[p['costs'][str(r['model'])] for r in active]
+    total=sum(r['api_us'] for r in rsv)
+    all_times=np.array([r['release_ms'] for r in rows])
+    sum_service=np.r_[0,np.cumsum([r['service_us']+80 for r in rsv])]
+    at=np.searchsorted(t,all_times+55,side='left'); fr=np.searchsorted(t,all_times-55,side='right')
+    peak=int(max(sum_service[at]-sum_service[fr],default=0))
+    return us,dict(reserved_us=total,max_neighbor_service_us=peak,feasible=total<=us and peak<=SERVICE_US)
+
+
+def run_case(out,args,client,name,c,config,profile,adaptive=False,dispatch='sigma'):
+    folder=out/name; jobs=table(c,config,adaptive); budget,limits=safe_budget(c,jobs,profile)
+    if not limits['feasible']:
+        if not folder.exists():
+            folder.mkdir();write_json(folder/'not_admitted.json',dict(limits,case=c,jobs=jobs))
+        return dict(not_admitted=True,**limits)
+    if folder.exists():return read(folder/'measurement.json') if (folder/'measurement.json').exists() else dict(error='incomplete first attempt')
+    if not all(r['model'] in MODELS for r in jobs):raise ValueError('job uses an unpermitted model')
+    offset=args.log.stat().st_size
+    try:
+        fly(args,client,folder,c,jobs,budget,vehicles=tuple(c['vehicles']),
+            joint18=settings(c,profile,adaptive,dispatch),mode='PIPE')
+    except Exception as exc:
+        folder.mkdir(exist_ok=True);write_json(folder/'failure.json',dict(error=repr(exc)))
+    finally:
+        write_json(folder/'contact.json',dict(events=contact_journal(args.log,offset)))
+        with args.log.open('rb') as stream:
+            stream.seek(offset); (folder/'contact.log').write_bytes(stream.read())
+    s=flight_score(folder,c,profile['costs'])
+    if (folder/'result.json').is_file():
+        raw=read(folder/'result.json'); req=raw['requests']
+        if any(r['model'] not in MODELS or r.get('inferred_model',r['model']) not in MODELS for r in req):
+            raise RuntimeError(f'{folder} selected forbidden model')
+        intervals=sorted((r['dpu_api_start_ns']//1000,r['dpu_api_end_ns']//1000) for r in req if 'dpu_api_start_ns' in r)
+        starts=[a for a,b in intervals]; blocked=[]
+        for r in req:
+            if 'dpu_start_ns' not in r:continue
+            t=r['ready_ns']//1000; k=bisect_right(starts,t)-1
+            if k>=0 and t<intervals[k][1] and r['dpu_start_ns']//1000>t:
+                blocked.append((t,r['dpu_start_ns']//1000-t))
+        windows=[(a*1e6,b*1e6) for bends in c['bends'] for a,b in bends]
+        bend_pressure=sum(any(a<=t<b for t,w in blocked) for a,b in windows)/len(windows)
+        bend_cross_step=sum(any(a<=t<b and w>=3000 for t,w in blocked) for a,b in windows)/len(windows)
+        wait=[(r['dpu_start_ns']-r['ready_ns'])/1e6 for r in req if 'dpu_start_ns' in r]
+        busy=union(intervals,0,c['duration_ms']*1000)/(c['duration_ms']*1000)
+        s.update(api_busy=busy,wait95_ms=float(np.percentile(wait,95)) if wait else None,
+                 ready_contended=sum(r.get('ready_count',0)>1 for r in req),bend_pressure=bend_pressure,
+                 bend_cross_step=bend_cross_step)
+    write_json(folder/'measurement.json',s)
+    print(name,{k:s.get(k) for k in ('finished','timing','contact','min_cm','bend_cm','dpu_us','wait95_ms','error')},flush=True)
+    if s.get('error') and (folder/'board.log').exists():
+        log=(folder/'board.log').read_text(encoding='utf-8',errors='replace')
+        if any(x in log for x in ('Connection refused','Connection timed out','No route to host','Connection reset')):
+            raise ConnectionError(f'Board transport lost at {folder}')
+    return s
+
+
+def specification(out):
+    p=out/'flight_design.json'
+    if p.exists():return read(p)
+    profile=out/'profile/profile.json'
+    spec=dict(profile_sha256=digest(profile),previous_routes_sha256=digest(SOURCE),models=list(MODELS),
+              phases=['straight','bend'],single_candidates=[[180,8],[180,18],[180,7],[90,18]],
+              seed_order=[1,-1],phase_reference_cost_model=8,price_per_100us=read(profile)['price_per_100us'],
+              candidates=[3,6,12,24,48],closed_loop_cap=12)
+    write_json(p,spec)
+    return spec
+
+
+def develop(out,args,client,profile):
+    plan=specification(out)
+    schedules=plan['single_candidates']; summary={}
+    for i,direction in enumerate(plan['seed_order']):
+        c=scene(1,'single',4.5,direction,1)
+        for t,m in (schedules if i==0 else reversed(schedules)):
+            name=f'single_{i+1}_{m}_{t}'
+            summary[name]=run_case(out,args,client,name,c,[(t,m)],profile)
+    c=scene(3,'reverse',4.5,1,1,True)
+    for mode in 'AC':
+        name=f'pilot_3_{mode}'
+        summary[name]=run_case(out,args,client,name,c,[(180,8)]*3,profile,mode=='C')
+    write_json(out/'development.json',summary)
+
+
+def candidates(c):
+    n=len(c['vehicles'])
+    return dict(default=[(180,8)]*n,quality=[(180,18)]*n,fast=[(90,18)]*n,
+                mixed=[(90,18) if i%3==0 else (180,8) for i in range(n)],
+                costly=[(180,7) if i%3==0 else (180,18) for i in range(n)])
+
+
+def geometry(c):
+    world=[]; planes=[]
+    for i in range(len(c['vehicles'])):
+        layout=c['layouts'][i]
+        t=np.linspace(0,c['route_finish_ms']/1000,217)
+        y=np.array([reference(layout,x)[1]+c['offsets'][i][1] for x in t]);world.append(y)
+        centers=[g.center.tolist() for g in gates(c,i)]
+        if not all(np.diff([p[0] for p in centers])>.34):raise ValueError('overlapping gates on a route')
+        planes.append(centers)
+    gap=min((float(min(abs(a-b))) for a,b in zip(world,world[1:])),default=None)
+    if gap is not None and gap<4:raise ValueError('adjacent lanes approach within 4 metres')
+    return dict(adjacent_lateral_gap_m=gap,centers_local_m=planes)
+
+
+def qualify_and_formal(out,args,client,profile):
+    final=out/'formal_freeze.json'
+    if final.exists():
+        freeze=read(final)
+        if freeze['profile']!=digest(out/'profile/profile.json'):raise RuntimeError('profile changed after freeze')
+        for row in freeze['rows']:
+            run_case(out,args,client,row['id'],row['scene'],row['config'],profile,row['arm']=='C')
+        return
+    replay=read(out/'device/device_summary.json')
+    if set(replay)!=set(read(out/'device/replay_freeze.json')['scenarios']):
+        raise RuntimeError('formal workload selection requires all frozen device scenarios')
+    reference_loads=[r['n'] for r in replay.values() if r['kind']=='normal' and r['window_fraction']>=.5]
+    target=min((n for n in reference_loads if n>3),default=12)
+    screening={}
+    for n in (6,12):
+        if n>target and any(r.get('qualified') and r.get('bend_pressure',0)>=.5 for r in screening.values()):break
+        c=scene(n,'reverse',4.5,1,1,True)
+        s=run_case(out,args,client,f'pilot_{n}_reference',c,[(180,8)]*n,profile,True)
+        screening[n]=dict(s,qualified=bool(s.get('finished') and s.get('clock_consistent') and s.get('on_time',0)>=.98*s.get('planned',1)))
+        write_json(out/'fleet_screening.json',screening)
+    eligible=[n for n,q in screening.items() if q['qualified']]
+    by_pressure=[n for n in eligible if n in reference_loads and screening[n].get('bend_pressure',0)>=.5]
+    high=min(by_pressure,default=max(eligible,default=3))
+    workloads=[3,high] if high>3 else [3]
+    choices={}
+    for n in workloads:
+        scores={}
+        for i,d in enumerate((1,-1),1):
+            c=scene(n,'reverse',4.5,d,1,True); options=candidates(c)
+            for name in (list(options) if i==1 else reversed(options)):
+                v=run_case(out,args,client,f'dev_{n}_{i}_{name}',c,options[name],profile)
+                scores.setdefault(name,[]).append(v)
+        eligible={k for k,rows in scores.items() if any('planned' in r for r in rows)}
+        if not eligible:raise RuntimeError(f'no executed fixed candidates at {n} UAVs')
+        def rank(k):
+            all_rows=scores[k]; complete=[r for r in all_rows if r.get('finished')]
+            return (-sum(r['timing'] for r in complete),-len(complete),
+                    -sum(r.get('on_time',0) for r in all_rows)/sum(r.get('planned',1) for r in all_rows),
+                    -sum(r['min_cm'] for r in complete)/max(1,len(complete)),
+                    sum(r.get('bend_cm') or 0 for r in complete)/max(1,len(complete)),
+                    sum(r.get('dpu_us',0) for r in all_rows),k)
+        ranked=sorted(eligible,key=rank);chosen=ranked[0]
+        choices[str(n)]=dict(selected=chosen,config=options[chosen],candidates=scores,ranking=ranked)
+    write_json(out/'static_selection.json',choices)
+    rows=[]
+    for n in workloads:
+        block=0
+        for variant,(shape,level,spread,narrow) in enumerate((('single',4.,False,False),('reverse',4.,True,False),('reverse',5.,False,True))):
+            for d in (1,-1):
+                block+=1;c=scene(n,shape,level,d,variant+2,spread,narrow)
+                for arm in ('AC' if block%2 else 'CA'):
+                    config=choices[str(n)]['config'] if arm=='A' else [(180,8)]*n
+                    qc=geometry(c)
+                    rows.append(dict(id=f'formal_{n:02}_{block:02}_{arm}',n=n,block=block,arm=arm,scene=c,config=config,
+                                     jobs=table(c,config,arm=='C'),reference_check=qc))
+    write_json(final,dict(rows=rows,profile=digest(out/'profile/profile.json'),reference_loads=reference_loads,
+                          replay_sha256=digest(out/'device/device_summary.json'),selection_sha256=digest(out/'static_selection.json'),
+                          board_sha256=digest(out/'runtime/arm_resources/ps_central_admission'),
+                          plugin_sha256=(out/'runtime/plugin_hash.txt').read_text().strip(),
+                          high=high,selection_basis='ready_window_pressure' if by_pressure else 'highest_qualified_closure',
+                          local_service_us=SERVICE_US))
+    for row in rows:
+        run_case(out,args,client,row['id'],row['scene'],row['config'],profile,row['arm']=='C')
+
+
+if __name__=='__main__':
+    import airsim
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('stage',choices=('develop','formal'));parser.add_argument('out',type=Path)
+    parser.add_argument('--binary',required=True);parser.add_argument('--log',type=Path,required=True)
+    parser.add_argument('--port',type=int,default=41593);a=parser.parse_args()
+    a.sim_host='192.168.77.1';a.jump='vitis-vm';a.board='axu3egb';a.remote_dir='/home/root/tcs_dnn_actions_20261201_001/validated'
+    a.jump_options=('-b','192.168.125.1');a.joint18=True
+    client=airsim.MultirotorClient(ip=a.sim_host,port=a.port,timeout_value=8)
+    if not client.ping():raise RuntimeError('isolated AirSim not ready')
+    profile=read(a.out/'profile/profile.json')
+    (develop if a.stage=='develop' else qualify_and_formal)(a.out,a,client,profile)

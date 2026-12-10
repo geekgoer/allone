@@ -39,3 +39,75 @@
 3. 若 C 更好，核对它是否花了更多实际计算、是否把时间转移到更有价值的窗口，并用 C 的默认固定配置或在线 T/c 加 EDF 消融查主要来源。若固定胜或持平，定位是本池一个固定模型已兼顾阶段、真实资源没打架，还是有争用但提前未传到采用。提交逐条日志与无板复算，分别写“何种负载、哪种控制配置、哪一组结果”。
 
 执行采用隔离目录，遵守基线与长尾线保护约定。提交前交接十档清单、板端和插件版本、冻结选择依据、负载实测图、闭环配对表与至少一个窗口的双机采用时间线。
+
+## 开发实测与续跑交接
+
+本轮已完成十档真板量测、八场单机和两场三机开发联仿。后续选档必须读取真板回放，当前保存了全部回放输入与预测，首次部署在启动推理前因 SHA 清单的 Windows 换行格式失败。修复写入启动脚本，失败现场保留在 `device/technical_01_hash_line_endings/`。自动审批达到额度，本轮后续真板运行等待续跑。正式 A/C 的机数、选表与场次尚无结果。[结果目录](../../controller_architecture_study/results/central_large_pool_20261210_001/) · [首次部署错误](../../controller_architecture_study/results/central_large_pool_20261210_001/device/technical_01_hash_line_endings/followup_stderr.log)
+
+### 十档真板结果
+
+320 条黄金输出均通过，最大绝对差 $4.46\times10^{-8}$。每档都接收了同样的 423 条既有开发 RAW237，共 4,230 次，选择器按其中六类阶段的教师拟合误差打分。直段两类有 188 和 99 条，入弯 37 和 22 条，出弯 40 和 37 条。先前保留集未用于本轮标定。[黄金请求和原始计时](../../controller_architecture_study/results/central_large_pool_20261210_001/profile/)
+
+| 参数量排名 | 模型 ID | DPU 调用 P50（ms） | DPU 调用 P99（ms） | 含 PS 板端服务 P99（ms） |
+| ---: | ---: | ---: | ---: | ---: |
+| 9 | 18 | 1.026 | 1.034 | 1.053 |
+| 10 | 8 | 0.943 | 0.949 | 0.966 |
+| 11 | 11 | 1.303 | 1.306 | 1.323 |
+| 12 | 14 | 1.664 | 1.671 | 1.688 |
+| 13 | 3 | 2.382 | 2.390 | 2.409 |
+| 14 | 16 | 2.024 | 2.030 | 2.047 |
+| 15 | 7 | 3.738 | 3.748 | 3.769 |
+| 16 | 17 | 3.106 | 3.111 | 3.129 |
+| 17 | 2 | 7.429 | 7.437 | 7.456 |
+| 18 | 6 | 11.754 | 11.759 | 11.780 |
+
+ID 8 最快。ID 18 多约 0.083 ms 即可在六类历史输入中都降低教师误差。ID 7 在直段两个类别、入弯继续向外偏和出弯继续向外偏的四类误差最低，代价为 ID 18 的约 3.64 倍。ID 2 和 6 的阶段误差在这批样本没有给出更强的排序信号，仍保留为合法候选。运行版删除了 6 ms 均分。周期、换模和预约改动只读取本机匹配状态及受影响预约，真正派发时检查所有已就绪同伴的期限。禁用名单在正式任务入口和选模时同时生效，三机联调中的实际模型 ID 也逐条复核。
+
+预约按实测 P99 服务加 80 µs，使用 55 ms 发布期限、24 ms 取样上限和 6 ms 派发后留量得到的 25 ms 局部筛选窗口。实际派发仍使用当时的样本新鲜度、旧命令保持期限和到期时间。这个窗口是经验筛选，单场还有相同 15.120 秒的设备时间上限，当前试验负载主要由共享单设备和实际采用期限限制。实际队列使用 EDF 和最多三种把前四项之一移到队首的次序，每次都检查就绪队列尾部。七项 C++ 断言覆盖昂贵模型能被选中、非法模型不可选、共同预约约束和第四条就绪任务能挡住不合格的重排。23 项 Python 回归通过。
+
+### 单机同周期换模和同模型加频
+
+以下每格是一个配对的实测差值，正横偏差表示误差减小。直段用前向 6–17 m，弯段用两段等长的 480 点评分。该批是独立开发弯的原向、镜像各一场新飞行。八场全部无接触完赛，命令全部按时采用。
+
+| 改动 | 方向 | 直段少偏（cm） | 整弯少偏（cm） | 最紧净空增量（cm） | 全程多用 DPU（ms） |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 180 ms，ID 8 → 18 | 原向 | +1.52 | +4.16 | +4.56 | +10.42 |
+| 180 ms，ID 8 → 18 | 镜像 | −0.11 | −1.56 | −1.58 | +10.25 |
+| 180 ms，ID 8 → 7 | 原向 | +2.08 | +2.24 | +2.22 | +344.00 |
+| 180 ms，ID 8 → 7 | 镜像 | +0.87 | −0.34 | +0.07 | +343.89 |
+| ID 18，180 → 90 ms | 原向 | −0.48 | +0.33 | +1.21 | +126.28 |
+| ID 18，180 → 90 ms | 镜像 | +0.58 | +1.82 | +2.73 | +126.45 |
+
+在这两个方向，给 ID 18 加频都提高了过门净空。全程加频中，直段多用约 119.1–119.3 ms，弯内多用约 4.10–4.11 ms。这个结果说明把加频限制在弯内值得试验。全程同周期换模的正负效果随方向变化，单机数据没有确定一个方向通用的模型大小规则。[单机图](../../controller_architecture_study/results/central_large_pool_20261210_001/00_单机阶段配置与DPU.pdf) · [逐门、门前实际采用与用时](../../controller_architecture_study/results/central_large_pool_20261210_001/single_stage_audit.json)
+
+### 三机链路与设备回放状态
+
+开发锚点两场均无接触完赛。固定 ID 8／180 ms 按时采用 369／369 条，实耗 349.214 ms。在线 C 按时采用 402／402 条，实耗 412.962 ms。C 安装 366 次，33 条为额外更新，真实模型采用为 ID 8 三条、ID 18 三百九十九条。日志中没有两个任务同时就绪，也没有弯窗内任务到达时正在执行其他推理。C 的直段多用 40.556 ms，弯内多用 22.474 ms，暂时未见直段让出设备。A/C 的输入 P95 约 6.98／7.03 ms，发命令到收到采用回执 P95 约 5.91／5.95 ms。C 选模与安装 P95 为 27 µs。三机 C 的正式复验还有待固定表开发选优。[三机开发记录](../../controller_architecture_study/results/central_large_pool_20261210_001/pilot_audit.json)
+
+在三机 C 的首个满足「入弯向外偏、同时加频」的窗口，Drone1 横偏增长约 0.258 m/s，采用的模型同为 18。#229、#232、#235 分别于 6.851、6.941、7.031 s 被飞控采用，连续间隔约 90 ms。固定参考在同一架的两个边界发布，约在 6.853、7.033 s 采用模型 8，中间没有更新。两位同伴在原有时点采用各自命令，没有就绪争用。这个窗口验证了加频及采用，净空和碰杆收益应从之后的正式 A/C 对照判断。[在线逐命令记录](../../controller_architecture_study/results/central_large_pool_20261210_001/pilot_3_C/)
+
+设备回放输入使用三机 C 的 402 条实际 RAW237 和记录的就绪偏移，按独立发布相位复用至 3、6、12、24、48 路。另冻结 48 路同步发布作上限参考。只用于离线自检的确定性 FIFO 预测给出 48 路错峰约 30% 调用占比，等待 P95 0.20 ms，48／96 个窗口有设备等待，达到 3 ms 名义机侧步长的窗口为零。48 路同步预测约 46.95 ms 等待 P95 和 115 条设备期限失败。真实回放完成前，这两个估计均不参与负载选择。[回放输入与哈希](../../controller_architecture_study/results/central_large_pool_20261210_001/device/replay_freeze.json) · [离线预测](../../controller_architecture_study/results/central_large_pool_20261210_001/device/forecast_only.json)
+
+### 版本与复跑
+
+闭环开发二进制 SHA-256 为 `006f2b6f7f2d1ddb6e6a352bab69741db7d06c7d91205e7f4c653571fafe3cb9`。带具名接触的 AirSim 插件 SHA-256 为 `d4712d388a7725e6f6e77013f499e942d706f10bf7efbdbb12f9151fab30d7a9`。可用 12 机 AirSim 场景内逐步资格验证 6、12 机。只有回放和实飞的预定弯窗均达到至少半数有运行中阻塞，才能称为主要争用档。否则同等硬件下用最高通过闭环资格的档位，称为实飞规模对照。回放确认后，固定表在独立开发双弯的两个方向中选取。每个正式方向与配置的发布表在首场正式飞行前写入 `formal_freeze.json`。
+
+```powershell
+Set-Location -LiteralPath 'F:\FalconReproduction\airsim_control'
+$out = 'controller_architecture_study/results/central_large_pool_20261210_001'
+$air = 'F:/Airsim/AirSim/PythonClient/.venv/Scripts/python.exe'
+$runner = 'controller_architecture_study/airsim_command_timing/run_large_pool.ps1'
+
+# 真板续跑，保留原开发和回放输入
+pwsh -NoProfile -File $runner -Output $out -Stage device
+if ($LASTEXITCODE -eq 0) { pwsh -NoProfile -File $runner -Output $out -Stage formal }
+
+# 无板复算，设备 audit 读取实际日志，forecast 计算离线预测
+& $air -m controller_architecture_study.airsim_command_timing.large_pool_profile "$out/profile" --read-only
+& $air -m controller_architecture_study.airsim_command_timing.large_pool_device forecast "$out/device"
+& $air -m controller_architecture_study.airsim_command_timing.large_pool_audit $out
+```
+
+回放结束后可用同一模块的 `audit` 子命令重算设备实测报告。安装 Matplotlib 后，闭环复算末尾加 `--figures` 可复画图。正式逐场 `result.json` 含发布、就绪、派发与 DPU，`adoption_audit.json` 含机侧实际采用，`contact.log` 和 `tracks.json` 用于实际碰杆、净空及整弯评分。活动日志仍在增加时，应等当前试次给出 `measurement.json` 再读取。
+
+[已核对的 144 项开发原始记录 SHA-256](../../controller_architecture_study/results/central_large_pool_20261210_001/开发原始记录.sha256)。该清单采用相对结果目录的路径，包含设备回放输入和开发记录。

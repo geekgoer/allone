@@ -73,7 +73,7 @@ def table(case,configs,optional=False):
     for i,(p,m) in enumerate(configs):
         for t in range(case['initial_phase_ms'][i],horizon,p):
             segment=2*sum(t>=b*1000 for _,b in case['bends'][i])+int(any(a*1000<=t<b*1000 for a,b in case['bends'][i]))
-            base=dict(vehicle=VEHICLES[i],release_ms=t,period_ms=p,model=m,priority=i,segment=segment)
+            base=dict(vehicle=case.get('vehicles',VEHICLES)[i],release_ms=t,period_ms=p,model=m,priority=i,segment=segment)
             rows.append(base)
             if optional and t+180<horizon:
                 rows.append(dict(base,release_ms=t+90,optional=True))
@@ -171,15 +171,15 @@ def flight_score(path,case,costs):
     if not all((path/f).is_file() for f in ('result.json','adoption_audit.json','tracks.json','contact.json')):
         return dict(finished=False,timing=False,contact=None,error=read(path/'failure.json') if (path/'failure.json').exists() else 'missing files')
     result=score(path); raw_data=read(path/'result.json'); tracks=read(path/'tracks.json')
-    origin=raw_data['server_origin_ns']
-    first_sim={v:next((r['sim_ns'] for r in tracks.get(v,[]) if r['host_ns']>=origin-15_000_000),None) for v in VEHICLES}
+    origin=raw_data['server_origin_ns']; vehicles=case.get('vehicles',VEHICLES)
+    first_sim={v:next((r['sim_ns'] for r in tracks.get(v,[]) if r['host_ns']>=origin-15_000_000),None) for v in vehicles}
     events=[e for e in read(path/'contact.json')['events'] if first_sim.get(e['vehicle']) is not None
             and e['sim_ns']>=first_sim[e['vehicle']]]
     bar_events=[e for e in events if e['object_name'].startswith('FullRoute_')]
     cutoff=min((e['sim_ns'] for e in events),default=float('inf'))
     gate_points=[]; values=[]; tail=[]
     limit=case['route_finish_ms']; speeds={}
-    for i,vehicle in enumerate(VEHICLES):
+    for i,vehicle in enumerate(vehicles):
         lane=[r for r in tracks[vehicle] if r['host_ns']>=raw_data['server_origin_ns'] and r['sim_ns']<cutoff]
         for gate,margin in zip(gates(case,i),result['quality'][vehicle]['gates']['margin_by_gate_m']):
             if margin is not None:
@@ -199,8 +199,8 @@ def flight_score(path,case,costs):
     deadline_ms=read(path/'config.json')['deadline_ms']
     slack=[(min(j['cutoff_ns'],j['release_ns']+deadline_ms*1e6)-j['adoption_upper_ns'])/1e6 for j in inferred
            if j.get('status')=='adopted' and 'adoption_upper_ns' in j]
-    unknown_contact=any(r['collision'] for v,lane in tracks.items() for r in lane if v in VEHICLES and r['host_ns']>=origin)
-    finished=(not events and not unknown_contact and len(gate_points)==12 and len(tail)==3 and all(tail)
+    unknown_contact=any(r['collision'] for v,lane in tracks.items() for r in lane if v in vehicles and r['host_ns']>=origin)
+    finished=(not events and not unknown_contact and len(gate_points)==4*len(vehicles) and len(tail)==len(vehicles) and all(tail)
               and all(q['gates']['aperture_crossings']==4 for q in result['quality'].values()))
     timing=result['clock_consistent'] and result['on_time']==result['planned'] and result['dpu_us']<=result['budget_us']
     reserved=sum(costs[str(r['model'])]['api_us'] for r in raw_data['requests'] if r['status']!='unused_opportunity')

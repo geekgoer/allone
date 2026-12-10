@@ -22,7 +22,7 @@ def statistics(rows):
 
 def initial(folder):
     result=read(folder/'result.json'); times=read(folder/'tracks.json'); origin=result['server_origin_ns']; entry={}
-    for v in VEHICLES:
+    for v in times:
         lane=times.get(v,[])
         if not lane: continue
         past=[r for r in lane if r['host_ns']<=origin]
@@ -35,14 +35,14 @@ def initial(folder):
     return entry
 
 
-def paired(a,c):
+def paired(a,c,expected=3):
     vals={}
     for v in a.keys()&c.keys():
         p,q=a[v],c[v]; norm=lambda k:float(np.linalg.norm(np.array(p[k])-q[k]))
         u,w=map(np.array,(p['quaternion'],q['quaternion']))
         angle=float(2*np.arccos(np.clip(abs(u@w)/(np.linalg.norm(u)*np.linalg.norm(w)),0,1)))
         vals[v]=dict(position_m=norm('position'),velocity_mps=norm('velocity'),angle_rad=angle)
-    return dict(aircraft=vals,pass_=len(vals)==3 and all(r['position_m']<=.035 and r['velocity_mps']<=.18 and r['angle_rad']<=.09 for r in vals.values()))
+    return dict(aircraft=vals,pass_=len(vals)==expected and all(r['position_m']<=.035 and r['velocity_mps']<=.18 and r['angle_rad']<=.09 for r in vals.values()))
 
 
 def input_check(out):

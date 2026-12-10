@@ -1,0 +1,74 @@
+param([Parameter(Mandatory=$true)][string]$Output,
+      [Parameter(Mandatory=$true)][ValidateSet('develop','device','formal')][string]$Stage)
+$ErrorActionPreference='Stop'
+Set-Location -LiteralPath (Join-Path $PSScriptRoot '../..')
+$out=(Resolve-Path -LiteralPath $Output).Path
+$runtime="$out/runtime"
+$board=@('-o','BatchMode=yes','-b','192.168.125.1','-o','ConnectTimeout=5','vitis-vm')
+$status=ssh @board 'ssh -o BatchMode=yes axu3egb "ps; netstat -anu"'
+if($LASTEXITCODE -or $status -match 'pool237_runner|ps_central_admission|ps_obligation|ps_onboard|tail_recovery|benchmark_segments|capacity_replay') { throw 'Board unavailable or busy' }
+$python='F:/Airsim/AirSim/PythonClient/.venv/Scripts/python.exe'
+if($Stage -eq 'device') {
+    $device="$out/device"
+    if(-not (Test-Path -LiteralPath "$device/replay_freeze.json")) {
+        & $python -m controller_architecture_study.airsim_command_timing.large_pool_device freeze $device
+        if($LASTEXITCODE){throw 'Cannot freeze replay'}
+    }
+    $vitis=(ssh @board 'mktemp -d /tmp/tcs_capacity_replay_XXXXXX').Trim()
+    if($LASTEXITCODE -or $vitis -notmatch '^/tmp/tcs_capacity_replay_[A-Za-z0-9]+$'){throw 'Cannot allocate replay build directory'}
+    $vitis | Set-Content -LiteralPath "$device/build_host.txt" -Encoding ascii
+    $prior='controller_architecture_study/results/central_dpu_capacity_20261209_002/capacity_replay'
+    Copy-Item -LiteralPath $prior -Destination "$device/capacity_replay"
+    $hash=(Get-FileHash -LiteralPath $prior).Hash.ToLowerInvariant()
+    [IO.File]::WriteAllText("$device/SHA256SUMS.txt", "$hash  capacity_replay`n", [Text.Encoding]::ASCII)
+    scp -o BatchMode=yes -o BindAddress=192.168.125.1 "$device/capacity_replay" "$device/SHA256SUMS.txt" "vitis-vm:$vitis/"
+    if($LASTEXITCODE){throw 'Cannot upload board replay binary'}
+    ssh @board "chmod +x $vitis/capacity_replay"
+    if($LASTEXITCODE){throw 'Cannot mark board replay binary executable'}
+    & (Join-Path $PSScriptRoot 'run_capacity_study.ps1') -Output $device -BindAddress 192.168.125.1
+    & $python -m controller_architecture_study.airsim_command_timing.large_pool_device audit $device
+    exit $LASTEXITCODE
+}
+$port=41593
+if(netstat -ano -p tcp | Select-String ":$port\s+.*LISTENING") { throw 'Private AirSim port busy' }
+$record="$runtime/board_binary.txt"
+if(-not (Test-Path -LiteralPath $record)) {
+    $hostWork=(Get-Content -LiteralPath "$runtime/build_host_path.txt" -Raw).Trim()
+    if($hostWork -notmatch '^/tmp/tcs_joint18_resources_[A-Za-z0-9]+$') { throw 'Unrecognized Vitis build directory' }
+    $install=(ssh @board 'ssh -o BatchMode=yes axu3egb "mktemp -d /home/root/tcs_large_pool_XXXXXX"').Trim()
+    if($LASTEXITCODE -or $install -notmatch '^/home/root/tcs_large_pool_[A-Za-z0-9]+$') { throw 'Cannot prepare isolated deployment' }
+    ssh @board "cd $hostWork/build_resources && sha256sum -c SHA256SUMS.txt && scp -p -o BatchMode=yes ps_central_admission axu3egb:$install/"
+    if($LASTEXITCODE){throw 'Board deployment failed'}
+    "$install/ps_central_admission" | Set-Content -Encoding ascii -LiteralPath $record
+}
+$binary=(Get-Content -Raw -LiteralPath $record).Trim()
+if($binary -notmatch '^/home/root/tcs_large_pool_[A-Za-z0-9]+/ps_central_admission$') {throw 'Unexpected board executable'}
+$expected=(Get-FileHash -LiteralPath "$runtime/arm_resources/ps_central_admission").Hash.ToLowerInvariant()
+$seen=ssh @board "ssh -o BatchMode=yes axu3egb 'sha256sum $binary'"
+if($LASTEXITCODE -or $seen -notlike "$expected *") {throw 'Board executable hash mismatch'}
+$seen | Add-Content -LiteralPath "$runtime/board_verify.log"
+$project=(Resolve-Path -LiteralPath 'controller_architecture_study/results/central_speed_ac_20261210_001/Blocks_speed').Path
+$plugin=(Get-FileHash -LiteralPath "$project/Plugins/AirSim/Binaries/Win64/UE4Editor-AirSim.dll").Hash
+$old=(Get-Content -Raw -LiteralPath 'controller_architecture_study/results/central_bend_severity_20261210_001/plugin_hash.txt').Trim()
+if($plugin -ne $old){throw 'Different contact plugin'}
+$plugin | Set-Content -LiteralPath "$runtime/plugin_hash.txt"
+$key=(Get-Date -Format 'yyyyMMdd_HHmmss')
+$log="$out/engine_${Stage}_${key}.log"
+$flag=('"{0}/Blocks.uproject" /Game/FalconEmpty -game -unattended -RenderOffscreen -nosound -ForceLogFlush -ResX=640 -ResY=400 -settings="{0}/diagnostic_settings.json" -abslog="{1}"' -f $project,$log)
+$sim=Start-Process -PassThru -WindowStyle Hidden -FilePath 'E:/epicGamesStrg/UE_4.27/Engine/Binaries/Win64/UE4Editor.exe' -ArgumentList $flag
+"$Stage $($sim.Id)" | Add-Content -LiteralPath "$runtime/blocks.log"
+try {
+    $ready=$null
+    for($i=0;$i -lt 100;$i++) {
+        $ready=netstat -ano -p tcp | Select-String (":$port\s+.*LISTENING\s+{0}\s*$" -f $sim.Id)
+        if($ready){break}
+        if($sim.HasExited){throw 'AirSim exited'}
+        Start-Sleep -Milliseconds 500
+    }
+    if(-not $ready){throw 'AirSim readiness timeout'}
+    $env:OPENBLAS_NUM_THREADS='1'
+    & $python -u -m controller_architecture_study.airsim_command_timing.large_pool_flight $Stage $out --binary $binary --log $log --port $port
+    if($LASTEXITCODE){throw 'Flight stage interrupted. See the individual attempt records.'}
+} finally {
+    if(-not $sim.HasExited){Stop-Process -InputObject $sim}
+}

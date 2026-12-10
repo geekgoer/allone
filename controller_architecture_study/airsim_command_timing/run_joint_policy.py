@@ -95,7 +95,7 @@ def score(folder):
             orders.append((tag,row['edf_first_tag']))
     quality={v:dict(gates=track_metrics(tracks.get(v,[]),case,i,origin),
                     bends=[spatial_score(tracks.get(v,[]),origin,case['layouts'][i],reference(case['layouts'][i],a)[0])
-                           for a,_ in case['bends'][i]]) for i,v in enumerate(VEHICLES)}
+                           for a,_ in case['bends'][i]]) for i,v in enumerate(case.get('vehicles',VEHICLES))}
     intervals=[]
     for d in decisions:
         if d['status']=='installed' and d['calls']==2:

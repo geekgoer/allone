@@ -1,37 +1,46 @@
-param([Parameter(Mandatory=$true)][string]$Output)
+param([Parameter(Mandatory=$true)][string]$Output,[string]$BindAddress)
 $ErrorActionPreference='Stop'
 Set-Location -LiteralPath (Join-Path $PSScriptRoot '../..')
 $out=(Resolve-Path -LiteralPath $Output).Path
-$snapshot=ssh -o BatchMode=yes vitis-vm 'ssh -o BatchMode=yes axu3egb "ps; netstat -anu; ls /sys/class/dpu /sys/kernel/debug 2>/dev/null || true"'
+$ssh=@('-o','BatchMode=yes')
+$scp=@('-o','BatchMode=yes')
+if($BindAddress){$ssh+=@('-b',$BindAddress);$scp+=@('-o',"BindAddress=$BindAddress")}
+$snapshot=ssh @ssh vitis-vm 'ssh -o BatchMode=yes axu3egb "ps; netstat -anu; ls /sys/class/dpu /sys/kernel/debug 2>/dev/null || true"'
 if($LASTEXITCODE -ne 0 -or $snapshot -match 'pool237_runner|ps_central_admission|ps_obligation|ps_onboard|tail_recovery|benchmark_segments|capacity_replay') { throw 'Board unavailable or occupied.' }
 $snapshot | Set-Content -Encoding ascii "$out/board_idle.log"
 $hostBuild=(Get-Content -Raw -LiteralPath "$out/build_host.txt").Trim()
 if($hostBuild -notmatch '^/tmp/tcs_capacity_replay_[A-Za-z0-9]+$') { throw 'Unexpected Vitis replay build directory.' }
-$install=(ssh -o BatchMode=yes vitis-vm 'ssh -o BatchMode=yes axu3egb "mktemp -d /home/root/tcs_capacity_replay_XXXXXX"').Trim()
+$install=(ssh @ssh vitis-vm 'ssh -o BatchMode=yes axu3egb "mktemp -d /home/root/tcs_capacity_replay_XXXXXX"').Trim()
 if($LASTEXITCODE -ne 0 -or $install -notmatch '^/home/root/tcs_capacity_replay_[A-Za-z0-9]+$') { throw 'Board replay directory allocation failed.' }
 $install | Set-Content -Encoding ascii "$out/board_path.txt"
 $names=(Get-Content -Raw -LiteralPath "$out/replay_freeze.json" | ConvertFrom-Json).scenarios.psobject.Properties.Name
 $local=@("$out/raw237.bin") + @($names | ForEach-Object { "$out/$_.json" })
 $exe=Get-FileHash -LiteralPath "$out/capacity_replay"
 $expected=$exe.Hash.ToLowerInvariant()
-& scp -o BatchMode=yes @local "vitis-vm:$hostBuild/"
+& scp @scp @local "vitis-vm:$hostBuild/"
 if($LASTEXITCODE -ne 0) { throw 'Vitis input upload failed.' }
 $files=@('capacity_replay','SHA256SUMS.txt','raw237.bin') + @($names | ForEach-Object { "$_.json" })
 if($names -match '[^a-z0-9_]') { throw 'Unexpected scenario name.' }
-ssh -o BatchMode=yes vitis-vm "cd $hostBuild && sha256sum -c SHA256SUMS.txt && scp -p -o BatchMode=yes $($files -join ' ') axu3egb:$install/"
+ssh @ssh vitis-vm "cd $hostBuild && sha256sum -c SHA256SUMS.txt && scp -p -o BatchMode=yes $($files -join ' ') axu3egb:$install/"
 if($LASTEXITCODE -ne 0) { throw 'Board deployment failed.' }
-$actual=ssh -o BatchMode=yes vitis-vm "ssh -o BatchMode=yes axu3egb 'sha256sum $install/capacity_replay'"
+$actual=ssh @ssh vitis-vm "ssh -o BatchMode=yes axu3egb 'sha256sum $install/capacity_replay'"
 if($LASTEXITCODE -ne 0 -or $actual -cnotlike "$expected *") { throw 'Board binary hash mismatch.' }
 $actual | Set-Content -Encoding ascii "$out/board_binary_verify.txt"
 foreach($name in $names) {
-    if (Test-Path -LiteralPath "$out/$name.jsonl") { throw "First attempt already exists for $name" }
+    if (Test-Path -LiteralPath "$out/$name.jsonl") {
+        $done = Test-Path -LiteralPath "$out/exit_codes.txt"
+        if($done -and (Get-Content -LiteralPath "$out/exit_codes.txt") -ccontains "$name 0" -and
+           (Test-Path -LiteralPath "$out/$name.stderr")) { continue }
+        throw "Preserved incomplete first attempt already exists for $name"
+    }
     Write-Output "REPLAY $name"
-    ssh -o BatchMode=yes vitis-vm "ssh -o BatchMode=yes axu3egb 'cd $install && ./capacity_replay raw237.bin $name.json > $name.jsonl 2> $name.stderr'"
+    ssh @ssh vitis-vm "ssh -o BatchMode=yes axu3egb 'cd $install && ./capacity_replay raw237.bin $name.json > $name.jsonl 2> $name.stderr'"
     $code=$LASTEXITCODE
-    ssh -o BatchMode=yes vitis-vm "cd $hostBuild && scp -o BatchMode=yes axu3egb:$install/$name.jsonl axu3egb:$install/$name.stderr ."
+    ssh @ssh vitis-vm "cd $hostBuild && scp -o BatchMode=yes axu3egb:$install/$name.jsonl axu3egb:$install/$name.stderr ."
     if($LASTEXITCODE -eq 0) {
-        scp -o BatchMode=yes "vitis-vm:$hostBuild/$name.jsonl" "vitis-vm:$hostBuild/$name.stderr" "$out/"
+        scp @scp "vitis-vm:$hostBuild/$name.jsonl" "vitis-vm:$hostBuild/$name.stderr" "$out/"
         if($LASTEXITCODE -ne 0) { throw "Cannot retrieve $name" }
     } else { throw "Cannot retrieve $name from board" }
     "$name $code" | Add-Content -Encoding ascii "$out/exit_codes.txt"
+    if($code -ne 0){throw "Replay failed for $name, see its captured output"}
 }

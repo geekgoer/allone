@@ -42,7 +42,7 @@ def track_metrics(track, case, plane, origin):
     marks=[]
     for gate in gates(case,plane):
         cross=next((c for a,b in zip(positions,positions[1:]) if (c:=segment_gate_crossing(a,b,gate))),None)
-        width=case.get('gate_widths', {}).get(VEHICLES[plane], {}).get(str(gate.index),case['width_m'])
+        width=case.get('gate_widths', {}).get(case.get('vehicles',VEHICLES)[plane], {}).get(str(gate.index),case['width_m'])
         marks.append(None if cross is None else margin(cross,width))
     report=dict(gates=len(marks), plane_crossings=sum(m is not None for m in marks),
                 aperture_crossings=sum(m is not None and m > -case['body_plus_margin_m'] for m in marks),

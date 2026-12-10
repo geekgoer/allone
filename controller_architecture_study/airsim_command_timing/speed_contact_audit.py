@@ -23,14 +23,14 @@ from .speed_contact_run import check_packets, wind_check
 LABELS={'single':'路线一 · 单弯','reverse':'路线二 · 反向双弯'}
 
 
-def event_list(folder,source,tracks):
+def event_list(folder,source,tracks,vehicles=VEHICLES):
     journal=folder/'contact.log'
     if not journal.is_file():return None
     events=contact_journal(journal,0)
     if (folder/'contact.json').is_file() and events!=read(folder/'contact.json')['events']:
         raise ValueError(f'{folder}: structured contacts disagree with the engine log')
     origin=source['server_origin_ns']
-    lo={v:next((r['sim_ns'] for r in tracks.get(v,[]) if r['host_ns']>=origin-15_000_000),None) for v in VEHICLES}
+    lo={v:next((r['sim_ns'] for r in tracks.get(v,[]) if r['host_ns']>=origin-15_000_000),None) for v in vehicles}
     return [e for e in events if lo.get(e['vehicle']) is not None and e['sim_ns']>=lo[e['vehicle']]]
 
 
@@ -49,7 +49,7 @@ def adoption(folder,v):
 def check_gate_geometry(folder,case):
     actual={r['name']:r for r in read(folder/'gates.json')}
     pose_errors=[];scale_errors=[];angles=[]
-    for i,v in enumerate(VEHICLES):
+    for i,v in enumerate(case.get('vehicles',VEHICLES)):
         for g in gates(case,i):
             world=Gate(g.index,g.center+case['offsets'][i],g.orientation)
             width=case.get('gate_widths',{}).get(v,{}).get(str(g.index),case['width_m'])
@@ -65,6 +65,7 @@ def check_gate_geometry(folder,case):
 
 def measure(folder,trial,design):
     case=design['routes'][trial['route']][trial['speed']]['case']
+    vehicles=case.get('vehicles',VEHICLES)
     tick=folder/'result.json'
     verdict=dict(id=trial['id'],arm=trial['arm'],contact=None,finished=False,endpoint='未知',
                  wind=wind_check(folder,trial['wind']),present=folder.is_dir())
@@ -78,19 +79,19 @@ def measure(folder,trial,design):
         raise ValueError(f'{folder} differs from the frozen launch')
     raw=read(tick); tracks=read(folder/'tracks.json'); origin=raw['server_origin_ns']
     geometry=check_gate_geometry(folder,case)
-    physics=event_list(folder,raw,tracks)
+    physics=event_list(folder,raw,tracks,vehicles)
     names={b['name'] for b in read(folder/'gates.json')}
     bars=[r for r in physics or [] if r['object_name'] in names]
     covered=all((lane:=tracks.get(v,[])) and lane[0]['host_ns']<=origin and
                 lane[-1]['host_ns']>=origin+(case['duration_ms']-120)*1e6 and
-                max(np.diff([r['host_ns'] for r in lane]),default=1e9)<=2.5e8 for v in VEHICLES)
-    telemetry_named={r['collision'] for v in VEHICLES for r in tracks.get(v,[])
+                max(np.diff([r['host_ns'] for r in lane]),default=1e9)<=2.5e8 for v in vehicles)
+    telemetry_named={r['collision'] for v in vehicles for r in tracks.get(v,[])
                      if r['host_ns']>=origin and r['collision'] in names}
     contact=True if bars else False if covered and physics is not None and not telemetry_named else None
     score=flight_score(folder,case,design['costs'])
     path_finish=case['route_finish_ms']
     end_source=[max((r['release_ms'] for r in raw['requests'] if r['vehicle']==v and r['status']=='adopted'),default=-1e9)
-                for v in VEHICLES]
+                for v in vehicles]
     controlled=min(end_source)>=path_finish-250
     finished=bool(score['finished'] and contact is False and controlled)
     status=('碰杆' if contact else '未知' if contact is None else '完赛' if finished else
@@ -106,7 +107,7 @@ def measure(folder,trial,design):
         first.update(t_ms=(host-origin)/1e6,cmd_id=last['id'] if last else None,
                      quaternion=near['quaternion'],velocity=near['velocity'])
     split={}
-    for i,v in enumerate(VEHICLES):
+    for i,v in enumerate(vehicles):
         lane=[j for j in tracks.get(v,[]) if j['host_ns']>=origin and (not first or j['sim_ns']<first['sim_ns'])]
         spans=case['score_spans_m'][i]
         a=spans[0][0]
@@ -126,7 +127,7 @@ def common_cost(out,data,minimum_x):
     folder=out/data['id']
     raw=read(folder/'result.json'); tracks=read(folder/'tracks.json')
     origin=raw['server_origin_ns']; total=0
-    for v in VEHICLES:
+    for v in tracks:
         line=next((r for r in tracks[v] if r['host_ns']>=origin and r['position'][0]>=minimum_x),None)
         if line is None:return None
         # All earlier requests have a logged completion. Use per-lane crossing
@@ -187,7 +188,7 @@ def witness(out,design,flight,pairs,route,target=None):
     hit=next((flight[p[k]]['first'] for k in 'AC' if flight[p[k]]['contact']),None)
     v=target['vehicle'] if target else hit['vehicle'] if hit else 'Drone2'
     g=target['gate'] if target else int(hit['object_name'].split('_')[2]) if hit else p['wind']['gate']
-    plane=VEHICLES.index(v); gate=list(gates(case,plane))[g-1]
+    plane=case.get('vehicles',VEHICLES).index(v); gate=list(gates(case,plane))[g-1]
     width=case.get('gate_widths',{}).get(v,{}).get(str(g),case['width_m'])
     basis=rotation(gate.orientation).T; series={}; window={}; contact_pose={}; choices={}; install=None
     for arm in 'AC':
