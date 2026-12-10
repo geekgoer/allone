@@ -2,6 +2,8 @@
 import argparse
 from bisect import bisect_right
 from collections import Counter
+import gzip
+import json
 from pathlib import Path
 
 import numpy as np
@@ -23,7 +25,7 @@ def trace(folder):
     config=read(folder/'config.json'); c=config['case']; policy=config['joint18']
     raw=read(folder/'result.json'); timeline=read(folder/'tracks.json')
     origin=raw['server_origin_ns']; duration=c['route_finish_ms']*1000; vehicles=c['vehicles']
-    observed={n:r['adopted_ns'] for v in vehicles for n,r in adoption(folder,v).items()}
+    observed={n:r for v in vehicles for n,r in adoption(folder,v).items()}
     requests={r['tag']:r for r in raw['requests']}; by=Counter(); groups={}; part={}
     violations=[]; candidates={}; holds={}
     running=sorted((r['dpu_api_start_ns']//1000,r['dpu_api_end_ns']//1000,r['tag']) for r in requests.values() if 'dpu_api_start_ns' in r)
@@ -56,9 +58,12 @@ def trace(folder):
             t=max(0.,r['position'][0]/5); bucket=next((w for w in groups[v]['windows'] if w['start_s']<=t<w['end_s']),None)
             if r['release_ms']*1000<duration:
                 groups[v]['bend_us' if bucket else 'straight_us']+=r['dpu_run_us']
-            adopt=(observed[r['tag']]-origin)/1e6 if r['tag'] in observed else None
+            ev=observed.get(r['tag']); adopt=(ev['adopted_ns']-origin)/1e6 if ev else None
             row=dict(vehicle=v,tag=r['tag'],release_ms=r['release_ms'],model=r.get('inferred_model'),period_ms=r['period_ms'],
-                     ready_ms=r['ready_ns']/1e6,dpu_ms=r['dpu_start_ns']/1e6,api_us=r['dpu_run_us'],adopt_ms=adopt,
+                     ready_ms=r['ready_ns']/1e6,dpu_ms=r['dpu_start_ns']/1e6,dpu_end_ms=r['dpu_done_ns']/1e6,
+                     api_us=r['dpu_run_us'],adopt_ms=adopt,deadline_ms=r['cutoff_ns']/1e6,
+                     send_ms=r['command_send_ns']/1e6 if 'command_send_ns' in r else None,
+                     receive_ms=(ev['received_ns']-origin)/1e6 if ev else None,
                      status=r['status'],in_bend=bucket is not None)
             if bucket:bucket['jobs'].append(row)
             if adopt is not None:seen.append(adopt)
@@ -105,12 +110,19 @@ def witness(a,c,case,summary_a,summary_c):
     events=[]
     for tag in ids:
         r=cr[tag]; key=(r['vehicle'],r['release_ms']); left=ap.get(key); right=cp.get(key)
+        t_ref=right['ready_ms'] if right else r['release_ms']
+        a_held=max((j for (v,_),j in ap.items() if v==key[0] and j['adopt_ms'] is not None and j['adopt_ms']<=t_ref),
+                   key=lambda j:j['adopt_ms'],default=None)
         i=case['vehicles'].index(key[0]); pos=r.get('position',[0.])[0]/5
         gate=next((g for g,t in enumerate(case['gate_times'][i],1) if t>=pos),len(case['gate_times'][i]))
         net=[next((q['net_cm'] for q in s.get('gates',[]) if (q['vehicle'],q['gate'])==(key[0],gate)),None)
              for s in (summary_a,summary_c)]
-        events.append(dict(key=key,A=left,C=right,adopt_C_minus_A_ms=(right['adopt_ms']-left['adopt_ms']
-                    if left and right and None not in (left['adopt_ms'],right['adopt_ms']) else None),next_gate=gate,net_cm=net))
+        comparisons={k:right[k]-left[k] if left and right and None not in (left[k],right[k]) else None
+                     for k in ('ready_ms','dpu_ms','dpu_end_ms','send_ms','receive_ms','adopt_ms')}
+        uncertainty=(a[0]['clock_span_us']+c[0]['clock_span_us'])/1000
+        events.append(dict(key=key,A=left,C=right,A_held_at_C_ready=a_held,C_minus_A=comparisons,
+                           adopt_C_minus_A_ms=comparisons['adopt_ms'],clock_span_sum_ms=uncertainty,
+                           next_gate=gate,net_cm=net))
     return dict(dispatch_ns=first['dispatch_ns'],kind='simultaneously_ready' if 'dispatch_snapshot' in first else 'arrived_during_running',
                 winner=first['tag'],edf=first['edf_first_tag'],participants=events)
 
@@ -122,6 +134,26 @@ def stage_delta(a,c):
         out[k]=dict(A_us=a[cost],C_us=c[cost],delta_us=c[cost]-a[cost],
                     delta_us_per_aircraft_s=c[cost]/c[time]-a[cost]/a[time] if min(a[time],c[time])>0 else None)
     return out
+
+
+def phase_example(a,c,case):
+    group=[a[1],c[1]]; requests=c[2]
+    def a_real_bend_change(r):
+        d=r.get('joint_decision',{})
+        if not (d.get('status')=='installed' and d['calls']==2 and d['group']>=2):return False
+        mid=requests[d['mid_tag']]
+        j=c[1].get((mid['vehicle'],mid['release_ms']),{})
+        return j.get('adopt_ms') is not None
+    source=next((r for r in requests.values() if a_real_bend_change(r)),None)
+    if not source:return None
+    t=source['release_ms']; v=source['vehicle']
+    others=[u for i,u in enumerate(case['vehicles']) if u!=v and not any(start<=t/1000<stop for start,stop in case['bends'][i])]
+    if not others:return None
+    peer=others[0]; plots={}
+    for arm,seq in zip('AC',group):
+        plots[arm]={u:sorted((r for (name,tm),r in seq.items() if name==u and t-90<=tm<=t+270),key=lambda r:r['release_ms'])
+                    for u in (v,peer)}
+    return dict(t_ms=t,decision=source['joint_decision'],recipient=v,straight_peer=peer,arms=plots)
 
 
 def single_report(out):
@@ -179,7 +211,9 @@ def audit(out):
             s.update(physical_details(p,c,s)); paths[name]=trace(p)
             data,_,_,candidate_checks=paths[name]
             s['execution']=data
-            if candidate_checks:write_json(out/(name+'_candidate_checks.json'),candidate_checks)
+            if candidate_checks:
+                with gzip.open(out/(name+'_candidate_checks.json.gz'),'wt',encoding='utf-8') as stream:
+                    json.dump(candidate_checks,stream,separators=(',',':'))
         q=pairs.setdefault((row['n'],row['block']),dict(case=c));q[row['arm']]=name
     results=[]
     for (n,b),q in pairs.items():
@@ -192,11 +226,17 @@ def audit(out):
         x=min(xs) if len(xs)==2*n and None not in xs else None
         matched=q['A'] in paths and q['C'] in paths
         sample=witness(paths[q['A']],paths[q['C']],q['case'],a,c) if matched else None
+        phase=phase_example(paths[q['A']],paths[q['C']],q['case']) if matched else None
+        allocation=None
+        if clean and matched:
+            aa,cc=(r['execution'] for r in (a,c))
+            allocation=dict(team=stage_delta(aa['stages'],cc['stages']),
+                            aircraft={v:stage_delta(aa['groups'][v],cc['groups'][v]) for v in q['case']['vehicles']})
         results.append(dict(n=n,block=b,A=q['A'],C=q['C'],label=label,initial=comparable,
                             net_cm=c['min_cm']-a['min_cm'] if ok else None,bend_cm=a['bend_cm']-c['bend_cm'] if ok else None,
                             extra_us=c['dpu_us']-a['dpu_us'] if clean else None,common_x_m=x,
                             common_cost_us=[common_cost(out,r,x) for r in (a,c)],first_bend_ready_group=sample,
-                            stage_dpu_delta=stage_delta(a['execution']['stages'],c['execution']['stages']) if clean and matched else None))
+                            first_bend_update_example=phase,stage_dpu_delta=allocation))
     aggregates={}
     for n in sorted({r['n'] for r in results}):
         q=[r for r in results if r['n']==n]
@@ -204,13 +244,37 @@ def audit(out):
         aggregates[n]=dict(**summary,endpoint=Counter(r['label'] for r in q))
     data=dict(pairs=results,runs=runs,aggregates=aggregates)
     write_json(out/'closed_loop_audit.json',data)
+    write_tables(out,data)
     return data
+
+
+def write_tables(out,data):
+    def val(x,scale=1.):return '—' if x is None else f'{x*scale:.3f}'
+    trials=data['runs']; pairs=data['pairs']
+    lines=['# 正式闭环首跑', '', '| 场次 | 机数 | 实体门结果 | 首碰杆 | 按时采用 | 实耗（ms） | P95 等待（ms） |',
+           '| --- | ---: | --- | --- | ---: | ---: | ---: |']
+    for p in pairs:
+        for k in 'AC':
+            name=p[k]; r=trials[name]; first=r.get('first') or {}; e=r.get('execution',{})
+            lines.append(f"| [{name}]({name}/) | {p['n']} | {r['endpoint']} | {first.get('object_name','—')} | "
+                         f"{r.get('on_time','—')} / {r.get('planned','—')} | {val(r.get('dpu_us'),.001)} | {val(e.get('wait95_ms'))} |")
+    lines+=['','| 对号 | 最紧净空 A／C（cm） | 横偏 A／C（cm） | 全程成本差 C−A（ms） | '
+             '共同路程（m） | 共同路程成本 A／C（ms） | 直段成本差 C−A（ms） | 弯内成本差 C−A（ms） | 起点可比 |',
+            '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |']
+    for p in pairs:
+        a,c=(trials[p[k]] for k in 'AC'); stages=(p.get('stage_dpu_delta') or {}).get('team',{})
+        lines.append(f"| {p['n']} 机 · {p['block']} | {val(a.get('min_cm'))}／{val(c.get('min_cm'))} | "
+                     f"{val(a.get('bend_cm'))}／{val(c.get('bend_cm'))} | {val(p['extra_us'],.001)} | {val(p['common_x_m'])} | "
+                     f"{'／'.join(val(x,.001) for x in p['common_cost_us'])} | {val(stages.get('straight',{}).get('delta_us'),.001)} | "
+                     f"{val(stages.get('bend',{}).get('delta_us'),.001)} | {'是' if p['initial']['pass_'] else '否或缺记录'} |")
+    (out/'逐场及配对.md').write_text('\n'.join(lines)+'\n',encoding='utf-8')
 
 
 def figures(out,data):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
 
     plt.rcParams.update({'font.family':['Microsoft YaHei','DejaVu Sans'],'axes.unicode_minus':False,'pdf.fonttype':42})
     def save(fig,name):
@@ -239,10 +303,21 @@ def figures(out,data):
         fig,axes=plt.subplots(1,3,layout='constrained',figsize=(11,3.4))
         for ax,axis,mul,label in zip(axes,('busy','wait95_us','window_fraction'),(100,.001,100),
                                     ('DPU 调用区间占比（%）','就绪到开算 P95（ms）','有运行中阻塞的弯窗（%）')):
-            ax.plot([r['n'] for r in normal],[r[axis]*mul for r in normal],'o-',c='#246B91',label='错峰回放')
+            line=normal[1:] if axis=='wait95_us' and normal[0]['wait95_us']>55000 else normal
+            ax.plot([r['n'] for r in line],[r[axis]*mul for r in line],'o-',c='#246B91',label='错峰回放')
+            if line is not normal:ax.scatter(3,normal[0][axis]*mul,c='#246B91')
             aligned=[r for r in rows.values() if r['kind']=='aligned']
             if aligned:ax.scatter([r['n'] for r in aligned],[r[axis]*mul for r in aligned],marker='s',color='#AC4B30',label='同步发布')
             ax.set(xlabel='回放控制路数',ylabel=label,xticks=[r['n'] for r in normal],ylim=(0,None));ax.grid(alpha=.22)
+        axes[1].set_yscale('log');axes[1].set_ylim(bottom=.035)
+        axes[1].axhline(3.,lw=.8,color='#45515F',ls=':',label='名义飞控步长')
+        if normal[0]['wait95_us']>55000 and normal[0]['window_fraction']==0:
+            axes[1].annotate('3 路首跑出现长等待，弯窗无运行中阻塞',xy=(3,normal[0]['wait95_us']/1000),xytext=(6,300),
+                             fontsize=8,arrowprops={'arrowstyle':'-','lw':.7})
+        confirm=out/'device/normal_03_confirm_summary.json'
+        if confirm.exists():
+            axes[1].scatter(3,read(confirm)['p95_wait_us']/1000,marker='D',c='#39764B',label='3 路补测')
+            axes[1].legend(handles=axes[1].get_legend_handles_labels()[0][-1:],loc='lower right',fontsize=8)
         axes[-1].legend(loc='lower right');fig.suptitle('真板设备回放 · 三条真实控制轨迹按相位复用')
         save(fig,'01_真板DPU负载和等待')
     if not data:return
@@ -258,10 +333,60 @@ def figures(out,data):
         ax.set(xlabel='闭环飞机数',ylabel=label,xticks=range(len(fleet)),xticklabels=[str(n) for n in fleet],xlim=(-.5,len(fleet)-.5))
         ax.axhline(0,lw=.8,color='#45515F',ls='--');ax.grid(alpha=.22)
     fig.suptitle('真实 DPU 联仿的 A/C 配对差值 · 轴底灰叉为缺少可比结果')
+    fig.legend(handles=[Line2D([],[],ls='',marker=m,c='#58616B',label=l) for m,l in [('o','原向'),('s','镜像')]],
+               loc='outside lower center',ncol=2,fontsize=8)
     save(fig,'02_闭环同负载配对')
 
     examples=[x for x in pairs if x['first_bend_ready_group']]
-    if not examples:return
+    complete=[p for p in pairs if all('execution' in data['runs'][p[k]] for k in 'AC')]
+    if complete:
+        largest=max(p['n'] for p in complete)
+        selected=next((p for p in examples if p['n']==largest),None) or next(p for p in complete if p['n']==largest)
+        fig,axes=plt.subplots(2,1,sharex=True,figsize=(11,3.2+.46*largest),layout='constrained')
+        colors=dict(zip(MODELS,plt.get_cmap('tab10').colors))
+        used=set(); logs={}
+        for ax,k in zip(axes,'AC'):
+            cfg=read(out/selected[k]/'config.json')['case']; execution,by_release,_,_=trace(out/selected[k])
+            logs[k]=list(by_release.values())
+            for i,v in enumerate(cfg['vehicles']):
+                for w in execution['groups'][v]['windows']:
+                    ax.broken_barh([(w['start_s'],w['end_s']-w['start_s'])],(i-.37,.74),facecolors='#E0E9F0',zorder=0)
+                for model in sorted({r['model'] for r in by_release.values() if r['vehicle']==v}):
+                    used.add(model)
+                    rr=[r for r in by_release.values() if r['vehicle']==v and r['model']==model]
+                    for period,marker in ((90,'|'),(180,'.')):
+                        t=[r['adopt_ms']/1000 for r in rr if r['adopt_ms'] is not None and r['period_ms']==period]
+                        if t:ax.scatter(t,[i]*len(t),c=[colors[model]],marker=marker,s=27 if period==90 else 11)
+                    failed=[r['dpu_ms']/1000 for r in rr if r['adopt_ms'] is None]
+                    if failed:ax.scatter(failed,[i]*len(failed),c='#9E3C25',marker='x',s=22)
+            ax.set(title=f"{k} · 已验证采用 {data['runs'][selected[k]]['on_time']} 条",
+                   yticks=range(len(cfg['vehicles'])),yticklabels=[str(i+1) for i in range(largest)],ylabel='飞机编号')
+        axes[-1].set_xlabel('自航程开始的时间（s）')
+        fig.legend(handles=[Line2D([],[],marker='o',c=colors[m],ls='',label=f'模型 {m}') for m in sorted(used)],
+                   loc='outside lower center',ncol=min(6,len(used)),fontsize=8)
+        fig.suptitle(f"{largest} 机第 {selected['block']} 对 · 浅蓝带为转弯，竖线和圆点为 90 与 180 ms 的实际采用\n"
+                     '点的颜色对应模型，具体模型与逐条等待见同目录的采用时间表')
+        save(fig,'04_逐机弯窗与实际采用')
+        write_json(out/'逐机飞控采用与设备时间.json',dict(A=logs['A'],C=logs['C'],pair=[selected['A'],selected['C']]))
+    if not examples:
+        group=[p for p in pairs if p['first_bend_update_example']]
+        if not group:return
+        p=max(group,key=lambda x:x['n']); e=p['first_bend_update_example'];t=e['t_ms']
+        fig,ax=plt.subplots(figsize=(10,3.3),layout='constrained')
+        labels=[]
+        for i,v in enumerate((e['recipient'],e['straight_peer'])):
+            for j,k in enumerate('AC'):
+                y=2*i+j; color='#246B91' if k=='A' else '#AC4B30'
+                labels.append(f"{v} {'转弯' if i==0 else '直段'} · {k}")
+                for r in e['arms'][k][v]:
+                    ready=r['ready_ms']-t; start=r['dpu_ms']-t
+                    ax.hlines(y,ready,start,color=color,linestyle=':')
+                    ax.barh(y,r['api_us']/1000,left=start,height=.26,color=color)
+                    if r['adopt_ms'] is not None:ax.scatter(r['adopt_ms']-t,y,marker='D',c=color,s=25)
+        ax.set(yticks=range(4),yticklabels=labels,xlabel='相对触发命令的发布时刻（ms）',
+               title=f"{p['n']} 机第 {p['block']} 对 · 转弯机与直段同伴的实际采用\n实块为 DPU，菱形为采用。图示时段未记录同时就绪的派发。")
+        ax.grid(axis='x',alpha=.25);save(fig,'03_同窗口的DPU与实际采用')
+        return
     largest=max(x['n'] for x in examples); p=next(x for x in examples if x['n']==largest)
     e=p['first_bend_ready_group']; parts=e['participants']
     anchor=min(r['ready_ms'] for j in parts for r in (j['A'],j['C']) if r)

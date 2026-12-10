@@ -90,6 +90,16 @@ def audit(out):
                            outcomes=Counter(r['outcome'] for r in raw),adoption=None)
         summary[name]['max_ready_at_dispatch']=int(summary[name]['max_ready_at_dispatch'])
     write_json(out/'device_summary.json',summary)
+    confirm=out/'normal_03_confirm.jsonl'
+    if confirm.exists():
+        plan=read(out/'normal_03.json')['jobs']
+        rows=[r for line in confirm.read_text(encoding='utf-8').splitlines() if 'id' in (r:=json.loads(line))]
+        if [r['id'] for r in rows]!=[r['id'] for r in plan]:raise RuntimeError('incomplete three-loop supplement')
+        waits=[r['begin_us']-j['ready_us'] for r,j in zip(rows,plan)]
+        busy=union([(r['api_start_us'],r['api_end_us']) for r in rows if 'api_start_us' in r],0,end)
+        fail=sum(r['outcome']!='completed' or r['end_us']-j['release_us']>55000 for r,j in zip(rows,plan))
+        write_json(out/'normal_03_confirm_summary.json',dict(n=len(rows),miss=fail,p95_wait_us=float(np.percentile(waits,95)),
+                   max_wait_us=max(waits),api_us=busy,busy_fraction=busy/end,first_run_remains='normal_03.jsonl'))
 
 
 def forecast(out):

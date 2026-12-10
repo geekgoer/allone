@@ -47,7 +47,7 @@ def adoption(folder,v):
 
 
 def check_gate_geometry(folder,case):
-    actual={r['name']:r for r in read(folder/'gates.json')}
+    fixtures=read(folder/'gates.json'); actual={r['name']:r for r in fixtures}
     pose_errors=[];scale_errors=[];angles=[]
     for i,v in enumerate(case.get('vehicles',VEHICLES)):
         for g in gates(case,i):
@@ -58,7 +58,7 @@ def check_gate_geometry(folder,case):
                 pose_errors.append(float(np.linalg.norm(r['position']-center)))
                 scale_errors.append(float(max(abs(2*np.array(r['actor_scale'])-scale))))
                 q=np.array(r['orientation']);angles.append(float(2*np.arccos(np.clip(abs(q@g.orientation)/np.linalg.norm(q),0,1))))
-    if not(len(actual)==len(pose_errors)==48 and max(pose_errors)<.025 and max(scale_errors)<.003 and max(angles)<.005):
+    if not(len(fixtures)==len(actual)==len(pose_errors) and max(pose_errors)<.025 and max(scale_errors)<.003 and max(angles)<.005):
         raise ValueError(f'{folder}: gate fixtures do not match frozen geometry')
     return dict(position_max_m=max(pose_errors),size_max_m=max(scale_errors),angle_max_rad=max(angles))
 
