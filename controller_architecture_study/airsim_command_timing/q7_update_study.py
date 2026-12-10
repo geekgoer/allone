@@ -215,8 +215,18 @@ def stages(out,f,ports,whole_bend=True):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action',choices=('preflight','all','midpoint')); p.add_argument('out',type=Path)
-    p.add_argument('--ports',type=int,nargs='+',default=[41610]); a=p.parse_args(); f=read(a.out/'freeze.json')
+    p.add_argument('action',choices=('preflight','all','midpoint','highspeed','sensitivity','board-screen')); p.add_argument('out',type=Path)
+    p.add_argument('--ports',type=int,nargs='+',default=[41610]); a=p.parse_args()
+    if a.action in ('highspeed','sensitivity','board-screen'):
+        from . import speed_ac_proxy
+        if a.action=='highspeed':
+            speed_ac_proxy.airsim_baseline(a.out,a.ports)
+        elif a.action=='sensitivity':
+            speed_ac_proxy.airsim_sensitivity(a.out,a.ports)
+        else:
+            speed_ac_proxy.run_board_screen(a.out,a.ports[0])
+        return
+    f=read(a.out/'freeze.json')
     for by_speed in f['routes'].values():
         for route in by_speed.values():
             # The held-out shape comes from Drone1, while all closed-loop runs

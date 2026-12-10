@@ -155,7 +155,10 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
         cfg['period_window']=period_window
     if joint18 is not None:
         cfg['joint18']=joint18
-    if wind is not None:
+    synchronized='route_finish_ms' in case
+    if synchronized:
+        cfg.update(speed_study=True,route_finish_ms=case['route_finish_ms'])
+    if wind is not None or synchronized:
         cfg['report_origin']=True
     write_json(folder/'config.json',dict(case=case,binary=args.binary,**cfg))
     with (folder/'board.log').open('w',encoding='utf-8') as err, subprocess.Popen(
@@ -209,7 +212,7 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
                     for name in vehicles:
                         client.client.call('falconFeatureAuditBegin',name)
                 stop=Event()
-                with ThreadPoolExecutor(max_workers=len(vehicles)+(wind is not None)) as pool:
+                with ThreadPoolExecutor(max_workers=len(vehicles)+int(wind is not None or synchronized)) as pool:
                     futures=[pool.submit(collect,stop,args.sim_host,args.port,v,bool(period_window) or joint18 is not None)
                              for v in vehicles]
                     wind_future=None
@@ -217,15 +220,22 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
                     origin=None
                     first=''
                     try:
-                        client.simPause(False)
+                        if not synchronized:
+                            client.simPause(False)
                         start='GO '+mode+' '+json.dumps(cfg)+'\n'
-                        if wind is not None:
+                        if wind is not None or synchronized:
                             board.stdin.write(start)
                             board.stdin.close()
                             board.stdin=None
                             first=pool.submit(board.stdout.readline).result(timeout=6)
                             origin=json.loads(first)['route_origin_ns']
-                            wind_future=pool.submit(drive_wind,args,stop,origin,wind,wind_records)
+                            if synchronized:
+                                resume=origin-5_000_000
+                                stop.wait(max(0.,(resume-perf_counter_ns())/1e9))
+                                client.simPause(False)
+                                write_json(folder/'start_clock.json',dict(release_origin_ns=origin,resumed_ns=perf_counter_ns()))
+                            if wind is not None:
+                                wind_future=pool.submit(drive_wind,args,stop,origin,wind,wind_records)
                             start=None
                         stdout,_=board.communicate(input=start,timeout=38)
                     except subprocess.TimeoutExpired:

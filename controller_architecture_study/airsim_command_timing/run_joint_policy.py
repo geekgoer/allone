@@ -3,7 +3,7 @@ import argparse
 from collections import Counter
 from pathlib import Path
 
-from .fullroute_plan import SPEED, VEHICLES, calendar, write_json
+from .fullroute_plan import VEHICLES, calendar, reference, write_json
 from .joint18_catalog import RESULTS
 from .run_fullroute import fly, read, track_metrics
 from .run_single_period_contrast import digest
@@ -94,7 +94,7 @@ def score(folder):
         if row.get('ready_count',0)>1:
             orders.append((tag,row['edf_first_tag']))
     quality={v:dict(gates=track_metrics(tracks.get(v,[]),case,i,origin),
-                    bends=[spatial_score(tracks.get(v,[]),origin,case['layouts'][i],SPEED*a)
+                    bends=[spatial_score(tracks.get(v,[]),origin,case['layouts'][i],reference(case['layouts'][i],a)[0])
                            for a,_ in case['bends'][i]]) for i,v in enumerate(VEHICLES)}
     intervals=[]
     for d in decisions:

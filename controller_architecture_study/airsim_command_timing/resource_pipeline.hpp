@@ -56,8 +56,20 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     const Ns budget=cfg.at("budget_us").get<Ns>();
     const auto& layouts=cfg.at("layouts");
     const auto& table=cfg.at("jobs");
+    const auto speed_study=cfg.value("speed_study",false);
+    const auto route_finish=cfg.value("route_finish_ms",24000)*ms;
     const std::array<std::string,3> names{{"Drone1","Drone2","Drone3"}};
-    require(layouts.size()>=1 && layouts.size()<=3 && horizon==24000*ms && table.size()>0,"invalid pipeline route");
+    require(layouts.size()>=1 && layouts.size()<=3 && table.size()>0 &&
+            (speed_study ? route_finish>=16000*ms && route_finish<=24000*ms && horizon==route_finish+540*ms
+                         : horizon==24000*ms),"invalid pipeline route");
+    std::array<double,3> forward{{1.6,1.6,1.6}}, start_x{{0.,0.,0.}}, finish_x{};
+    if (speed_study) for (std::size_t i=0;i<layouts.size();++i) {
+        const auto guide=f::Trajectory::from_layout(layouts.at(i));
+        const auto initial=guide.evaluate(0.);
+        forward[i]=initial.velocity[0]; start_x[i]=initial.position[0];
+        finish_x[i]=guide.evaluate(double(route_finish)/1e9).position[0];
+        require(std::isfinite(forward[i]) && forward[i]>0.,"invalid forward reference speed");
+    }
     const auto calibration=f::Calibration::from_json(spec.at("calibration"));
     const auto clock=calibrate(main_rpc);
     std::array<std::unique_ptr<rpc::client>,3> links;
@@ -164,14 +176,14 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             version=s.id; held=s.adopted; unconfirmed=0;
         };
         const auto describe=[&](const Sample& s) {
-            const auto t=std::max(0.,s.position[0]/1.6);
+            const auto t=std::max(0.,(s.position[0]-start_x[plane])/forward[plane]);
             const auto ref=guides[plane].evaluate(t);
             const double e=s.position[1]-ref.position[1];
-            const double slope=s.velocity[1]-ref.velocity[1]*s.velocity[0]/1.6;
+            const double slope=s.velocity[1]-ref.velocity[1]*s.velocity[0]/forward[plane];
             int phase=0;
             for (const auto& bend:settings.at("bends").at(plane)) {
                 const double a=bend.at(0), b=bend.at(1);
-                if (t>=a && t<b+.45) {phase=t<(a+b)/2 ? 1 : 2; break;}
+                if (t>=a && t<b+.45*1.6/forward[plane]) {phase=t<(a+b)/2 ? 1 : 2; break;}
             }
             const bool outward=std::abs(e)>.01 && e*slope>0.;
             return std::make_pair(2*phase+int(outward), e*slope>=0. ? std::abs(slope) : 0.);
@@ -226,8 +238,15 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                     w.log["position"]=w.input.position;
                     w.log["velocity"]=w.input.velocity;
                     w.log["quaternion"]=w.input.quaternion;
-                    if (window_trace && relative(w.release)>=17000*ms && relative(w.release)<=20200*ms)
+                    if (speed_study || (window_trace && relative(w.release)>=17000*ms && relative(w.release)<=20200*ms))
                         w.log["raw237"]=w.input.raw;
+                    if (speed_study && joint) {
+                        const auto t=std::max(0.,(w.input.position[0]-start_x[plane])/forward[plane]);
+                        const auto ref=guides[plane].evaluate(t);
+                        w.log["route_progress"]={{"s",t},{"position",ref.position},{"velocity",ref.velocity},
+                            {"acceleration",ref.acceleration},{"group",describe(w.input).first},
+                            {"remaining_m",std::max(0.,finish_x[plane]-w.input.position[0])}};
+                    }
                     if (joint) w.weight=1.+describe(w.input).second*.180/.08;
                     {
                         std::unique_lock<std::mutex> lock(mutex);
@@ -243,7 +262,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                     if (!w.log.count("status") && now()>=w.cutoff) w.log["status"]="late_before_send";
                     if (!w.log.count("status")) {
                         auto u=f::native_rpc_command(f::prepare_live_command(w.output,calibration));
-                        if (window_trace) {
+                        if (window_trace || speed_study) {
                             w.log["dnn_output"]=w.output;
                             w.log["command_rates_throttle"]={u.roll_rate,u.pitch_rate,u.yaw_rate,u.throttle};
                         }
@@ -445,6 +464,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                 const Ns use=result.run_end_us-result.run_start_us;
                 w.log["dpu_run_us"]=use;
                 w.log["inferred_model"]=w.model;
+                if (speed_study) w.log["saturated_input_channels"]=result.rejected_channels;
                 spent+=use;
                 if (!result.status) std::copy_n(result.output.begin(),w.output.size(),w.output.begin());
                 else {

@@ -1,5 +1,5 @@
 param([Parameter(Mandatory=$true)][string]$Output,
-      [ValidateSet('preflight','all','midpoint')][string]$Action='all',
+      [ValidateSet('preflight','all','midpoint','highspeed','sensitivity','board-screen')][string]$Action='all',
       [ValidateRange(1,6)][int]$Workers=3,
       [int]$BasePort=41610,
       [string]$Python='D:/files/PYTHON/cv_lab/Yolov8_Beginner_Demo-main/.venv/Scripts/python.exe')

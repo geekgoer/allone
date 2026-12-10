@@ -35,7 +35,7 @@ def remote(args, spec):
         extra = ['--joint18']
     board = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', args.board,
              shlex.join(['exec', args.binary, args.sim_host, str(args.port), spec,*extra])]
-    return ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
+    return ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',*getattr(args,'jump_options',()),
             args.jump, shlex.join(board)] if args.jump else board
 
 

@@ -48,7 +48,9 @@ def spatial_score(track, origin, layout, start_m=START_M):
     fraction = (grid-x[idx])/(x[idx+1]-x[idx])
     interpolated = xyz[idx] + fraction[:,None]*(xyz[idx+1]-xyz[idx])
     when = time[idx] + fraction*(time[idx+1]-time[idx])
-    ref = np.asarray([reference(layout, v/SPEED) for v in grid_m])
+    forward=reference(layout,0.,1)[0]
+    zero=reference(layout,0.)[0]
+    ref = np.asarray([reference(layout, (v-zero)/forward) for v in grid_m])
     error = 100*(interpolated[1:-1,1:]-ref[:,1:])
     return dict(equivalent_cm=equivalent_cm(error[:,0]),mean_cm=float(np.mean(abs(error[:,0]))),
                 peak_cm=float(max(abs(error[:,0]))),max_height_cm=float(max(abs(error[:,1]))),
