@@ -80,7 +80,7 @@ def table(case,configs,optional=False):
     return sorted(rows,key=lambda r:(r['release_ms'],r['priority']))
 
 
-def nominations(case,plan,budget):
+def nominations(case,plan,budget,fixed_candidates=None):
     horizon=case['duration_ms']; costs=plan['costs']; errors=plan['phase_mse']
     def prices(c):
         return sum(ceil((horizon-phase)/p)*costs[str(m)]['api_us'] for phase,(p,m) in zip(case['initial_phase_ms'],c))
@@ -101,8 +101,9 @@ def nominations(case,plan,budget):
         unit.append([(p,m,quality[m]) for p in range(70,196,5) for m in frontier
                      if valid(((p,m),(195,5),(195,5)))])
     picks={}
-    for n in ('mixed','small80','fixed105'):
-        periods,models=plan['fixed_specs'][n]; c=tuple(zip(periods,models))
+    if fixed_candidates is None:
+        fixed_candidates={n:tuple(zip(*plan['fixed_specs'][n])) for n in ('mixed','small80','fixed105')}
+    for n,c in fixed_candidates.items():
         if valid(c): picks[n]=c
     modes={False:None,True:None}; counts=Counter()
     for a,b,c in product(*unit):
@@ -187,8 +188,10 @@ def flight_score(path,case,costs):
             last=list(gates(case,i))[-1]; axis=rotation(last.orientation)[:,0]
             tail.append(float(axis@(np.array(lane[-1]['position'])-last.center))>.62)
             speeds[vehicle]=median(r['velocity'][0] for r in lane)
-        for j,(l,h) in enumerate(case['bends'][i],1):
-            v=spatial_score(lane,raw_data['server_origin_ns'],case['layouts'][i],reference(case['layouts'][i],l)[0])
+        spans=case.get('score_spans_m')
+        for j,(l,h) in enumerate(spans[i] if spans else case['bends'][i],1):
+            v=spatial_score(lane,origin,case['layouts'][i],l,h) if spans else spatial_score(
+                lane,origin,case['layouts'][i],reference(case['layouts'][i],l)[0])
             values.append(dict(vehicle=vehicle,bend=j,**v))
     inferred=[j for j in raw_data['requests'] if 'dpu_run_us' in j]
     waits=[(j['dpu_start_ns']-j['ready_ns'])/1e6 for j in inferred]

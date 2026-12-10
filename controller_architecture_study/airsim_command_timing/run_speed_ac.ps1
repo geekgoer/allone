@@ -1,6 +1,8 @@
 param([Parameter(Mandatory=$true)][string]$Output,
       [string]$Python='F:/Airsim/AirSim/PythonClient/.venv/Scripts/python.exe',
-      [string]$ComparisonOutput)
+      [string]$ComparisonOutput,
+      [switch]$ContactStudy,
+      [switch]$RetryTechnical)
 $ErrorActionPreference='Stop'
 Set-Location -LiteralPath (Join-Path $PSScriptRoot '../..')
 $out=(Resolve-Path -LiteralPath $Output).Path
@@ -25,7 +27,9 @@ if($binary -notmatch '^/home/root/tcs_speed_ac_[A-Za-z0-9]+/ps_central_admission
 $expected=(Get-FileHash "$out/arm_resources/ps_central_admission").Hash.ToLowerInvariant()
 $seen=ssh @sshArgs "ssh -o BatchMode=yes axu3egb 'sha256sum $binary'"
 if($LASTEXITCODE -or $seen -notlike "$expected *") {throw 'Board binary does not match host copy'}
-$seen | Add-Content -LiteralPath "$out/board_binary_verify.log"
+$logOutput=$out
+if($ContactStudy) { $logOutput=$study }
+$seen | Add-Content -LiteralPath "$logOutput/board_binary_verify.log"
 $project=Join-Path $out 'Blocks_speed'
 $base='controller_architecture_study/results/central_gate_duration_20261209_001/Blocks_joint18'
 if(-not (Test-Path "$project/Blocks.uproject")) {
@@ -35,10 +39,11 @@ if(-not (Test-Path "$project/Blocks.uproject")) {
 $dll='Plugins/AirSim/Binaries/Win64/UE4Editor-AirSim.dll'
 $hash=(Get-FileHash "$project/$dll").Hash
 if($hash -ne (Get-FileHash "$base/$dll").Hash) {throw 'Different contact-rated plugin'}
-$hash | Set-Content -LiteralPath "$out/plugin_hash.txt"
+$hash | Set-Content -LiteralPath "$logOutput/plugin_hash.txt"
 $flag=('"{0}/Blocks.uproject" /Game/FalconEmpty -game -unattended -RenderOffscreen -nosound -ForceLogFlush -ResX=640 -ResY=400 -settings="{0}/diagnostic_settings.json"' -f $project)
+if($ContactStudy) { $flag += (' -abslog="{0}/engine_contact.log"' -f $study) }
 $sim=Start-Process -PassThru -WindowStyle Hidden -FilePath 'E:/epicGamesStrg/UE_4.27/Engine/Binaries/Win64/UE4Editor.exe' -ArgumentList $flag
-$sim.Id | Add-Content -LiteralPath "$out/blocks_processes.log"
+$sim.Id | Add-Content -LiteralPath "$logOutput/blocks_processes.log"
 try {
     $ready=$null
     for($i=0;$i -lt 100;$i++) {
@@ -48,7 +53,13 @@ try {
         Start-Sleep -Milliseconds 500
     }
     if(-not $ready){throw 'Isolated AirSim readiness timeout'}
-    & $Python -u -m controller_architecture_study.airsim_command_timing.speed_ac_study run $study --binary $binary --blocks $project
+    if($ContactStudy) {
+        $more=@()
+        if($RetryTechnical){$more+=@('--retry-technical')}
+        & $Python -u -m controller_architecture_study.airsim_command_timing.speed_contact_run run $study --binary $binary @more
+    } else {
+        & $Python -u -m controller_architecture_study.airsim_command_timing.speed_ac_study run $study --binary $binary --blocks $project
+    }
     if($LASTEXITCODE){throw 'Three-speed run failed. Retain its evidence.'}
 } finally {
     if(-not $sim.HasExited){Stop-Process -InputObject $sim}

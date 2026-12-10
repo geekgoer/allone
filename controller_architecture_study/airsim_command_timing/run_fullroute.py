@@ -140,6 +140,34 @@ def drive_wind(args, stop, origin, schedule, records):
         records.append(dict(cleanup=True,started_ns=began,returned_ns=perf_counter_ns(),wind=[0.,0.,0.]))
 
 
+def drive_spatial_wind(args, stop, origin, spec, records):
+    import airsim
+
+    client=airsim.MultirotorClient(ip=args.sim_host,port=args.port,timeout_value=2)
+    try:
+        if stop.wait(max(0,(origin-perf_counter_ns())/1e9)):
+            return
+        while not stop.is_set():
+            state=client.getMultirotorState(vehicle_name=spec['vehicle'])
+            x=state.kinematics_estimated.position.x_val
+            if x>=spec['trigger_x_m']:
+                start=perf_counter_ns()
+                records.append(dict(trigger=True,vehicle=spec['vehicle'],x_m=x,
+                                    sim_ns=state.timestamp,host_ns=start))
+                for ms,vector in spec['schedule']:
+                    if stop.wait(max(0,(start+round(ms*1e6)-perf_counter_ns())/1e9)):
+                        return
+                    call=perf_counter_ns()
+                    client.simSetWind(airsim.Vector3r(*vector))
+                    records.append(dict(target_ms=ms,started_ns=call,returned_ns=perf_counter_ns(),wind=vector))
+                return
+            stop.wait(.005)
+    finally:
+        call=perf_counter_ns()
+        client.simSetWind(airsim.Vector3r())
+        records.append(dict(cleanup=True,started_ns=call,returned_ns=perf_counter_ns(),wind=[0.,0.,0.]))
+
+
 def fly(args, client, folder, case, calendar, budget, order_probe=0, observation_ms=0, period_window=None, joint18=None,
         vehicles=VEHICLES, mode="ROUTE", wind=None):
     import airsim
@@ -235,7 +263,8 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
                                 client.simPause(False)
                                 write_json(folder/'start_clock.json',dict(release_origin_ns=origin,resumed_ns=perf_counter_ns()))
                             if wind is not None:
-                                wind_future=pool.submit(drive_wind,args,stop,origin,wind,wind_records)
+                                worker=drive_spatial_wind if isinstance(wind,dict) else drive_wind
+                                wind_future=pool.submit(worker,args,stop,origin,wind,wind_records)
                             start=None
                         stdout,_=board.communicate(input=start,timeout=38)
                     except subprocess.TimeoutExpired:

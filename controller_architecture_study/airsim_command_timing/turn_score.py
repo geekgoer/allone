@@ -18,7 +18,7 @@ def equivalent_cm(error_cm):
     return float(np.mean(np.abs(error_cm)**4)**.25)
 
 
-def spatial_score(track, origin, layout, start_m=START_M):
+def spatial_score(track, origin, layout, start_m=START_M, end_m=None):
     if len(track) < 2:
         return dict(gap='missing_trajectory')
     xyz = np.asarray([p['position'] for p in track], dtype=float)
@@ -32,8 +32,11 @@ def spatial_score(track, origin, layout, start_m=START_M):
     def first_forward(target):
         return next((i for i in range(len(x)-1) if x[i] < target <= x[i+1]), None)
 
-    end_m = start_m+(END_M-START_M)
-    grid_m = start_m+(GRID_M-START_M)
+    if end_m is None:
+        end_m = start_m+(END_M-START_M)
+        grid_m = start_m+(GRID_M-START_M)
+    else:
+        grid_m = start_m+(np.arange(len(GRID_M))+.5)*(end_m-start_m)/len(GRID_M)
     entry, exit = first_forward(start_m), first_forward(end_m)
     if entry is None or exit is None or entry > exit:
         return dict(gap='incomplete_spatial_interval',entered=entry is not None)
