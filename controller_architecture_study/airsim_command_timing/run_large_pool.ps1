@@ -1,10 +1,31 @@
 param([Parameter(Mandatory=$true)][string]$Output,
-      [Parameter(Mandatory=$true)][ValidateSet('develop','device','formal')][string]$Stage)
+      [Parameter(Mandatory=$true)][ValidateSet('develop','device','formal','equal-cost')][string]$Stage,
+      [switch]$VitisBridge,
+      [switch]$RetryEqualCost12)
 $ErrorActionPreference='Stop'
 Set-Location -LiteralPath (Join-Path $PSScriptRoot '../..')
 $out=(Resolve-Path -LiteralPath $Output).Path
 $runtime="$out/runtime"
+if($Stage -eq 'equal-cost') {
+    $frozen=(Resolve-Path -LiteralPath 'controller_architecture_study/results/central_large_pool_20261210_001').Path
+    $runtime="$frozen/runtime"
+    foreach($p in @('runtime','profile')) { New-Item -ItemType Directory -Force -Path "$out/$p" | Out-Null }
+    if(-not (Test-Path -LiteralPath "$out/profile/profile.json")) {
+        Copy-Item -LiteralPath "$frozen/profile/profile.json" -Destination "$out/profile/profile.json"
+    }
+}
 $board=@('-o','BatchMode=yes','-b','192.168.125.1','-o','ConnectTimeout=5','vitis-vm')
+$flyOptions=@()
+if($RetryEqualCost12) {
+    if($Stage -ne 'equal-cost'){throw 'RetryEqualCost12 requires the equal-cost stage'}
+    $flyOptions+=@('--retry-equal-cost-12')
+}
+if($VitisBridge) {
+    if($Stage -ne 'equal-cost'){throw 'VitisBridge is available for the deployed equal-cost binary'}
+    $board=@('-o','BatchMode=yes','-b','192.168.77.1','-o','ConnectTimeout=5',
+             '-o','HostName=192.168.77.3','-o','HostKeyAlias=192.168.125.185','vitis-vm')
+    $flyOptions+=@('--vitis-bridge')
+}
 $status=ssh @board 'ssh -o BatchMode=yes axu3egb "ps; netstat -anu"'
 if($LASTEXITCODE -or $status -match 'pool237_runner|ps_central_admission|ps_obligation|ps_onboard|tail_recovery|benchmark_segments|capacity_replay') { throw 'Board unavailable or busy' }
 $python='F:/Airsim/AirSim/PythonClient/.venv/Scripts/python.exe'
@@ -33,6 +54,7 @@ $port=41593
 if(netstat -ano -p tcp | Select-String ":$port\s+.*LISTENING") { throw 'Private AirSim port busy' }
 $record="$runtime/board_binary.txt"
 if(-not (Test-Path -LiteralPath $record)) {
+    if($Stage -eq 'equal-cost'){throw 'The frozen large-pool deployment record is missing'}
     $hostWork=(Get-Content -LiteralPath "$runtime/build_host_path.txt" -Raw).Trim()
     if($hostWork -notmatch '^/tmp/tcs_joint18_resources_[A-Za-z0-9]+$') { throw 'Unrecognized Vitis build directory' }
     $install=(ssh @board 'ssh -o BatchMode=yes axu3egb "mktemp -d /home/root/tcs_large_pool_XXXXXX"').Trim()
@@ -46,17 +68,17 @@ if($binary -notmatch '^/home/root/tcs_large_pool_[A-Za-z0-9]+/ps_central_admissi
 $expected=(Get-FileHash -LiteralPath "$runtime/arm_resources/ps_central_admission").Hash.ToLowerInvariant()
 $seen=ssh @board "ssh -o BatchMode=yes axu3egb 'sha256sum $binary'"
 if($LASTEXITCODE -or $seen -notlike "$expected *") {throw 'Board executable hash mismatch'}
-$seen | Add-Content -LiteralPath "$runtime/board_verify.log"
+$seen | Add-Content -LiteralPath "$out/runtime/board_verify.log"
 $project=(Resolve-Path -LiteralPath 'controller_architecture_study/results/central_speed_ac_20261210_001/Blocks_speed').Path
 $plugin=(Get-FileHash -LiteralPath "$project/Plugins/AirSim/Binaries/Win64/UE4Editor-AirSim.dll").Hash
 $old=(Get-Content -Raw -LiteralPath 'controller_architecture_study/results/central_bend_severity_20261210_001/plugin_hash.txt').Trim()
 if($plugin -ne $old){throw 'Different contact plugin'}
-$plugin | Set-Content -LiteralPath "$runtime/plugin_hash.txt"
+$plugin | Set-Content -LiteralPath "$out/runtime/plugin_hash.txt"
 $key=(Get-Date -Format 'yyyyMMdd_HHmmss')
 $log="$out/engine_${Stage}_${key}.log"
 $flag=('"{0}/Blocks.uproject" /Game/FalconEmpty -game -unattended -RenderOffscreen -nosound -ForceLogFlush -ResX=640 -ResY=400 -settings="{0}/diagnostic_settings.json" -abslog="{1}"' -f $project,$log)
 $sim=Start-Process -PassThru -WindowStyle Hidden -FilePath 'E:/epicGamesStrg/UE_4.27/Engine/Binaries/Win64/UE4Editor.exe' -ArgumentList $flag
-"$Stage $($sim.Id)" | Add-Content -LiteralPath "$runtime/blocks.log"
+"$Stage $($sim.Id)" | Add-Content -LiteralPath "$out/runtime/blocks.log"
 try {
     $ready=$null
     for($i=0;$i -lt 100;$i++) {
@@ -67,7 +89,7 @@ try {
     }
     if(-not $ready){throw 'AirSim readiness timeout'}
     $env:OPENBLAS_NUM_THREADS='1'
-    & $python -u -m controller_architecture_study.airsim_command_timing.large_pool_flight $Stage $out --binary $binary --log $log --port $port
+    & $python -u -m controller_architecture_study.airsim_command_timing.large_pool_flight $Stage $out --binary $binary --log $log --port $port @flyOptions
     if($LASTEXITCODE){throw 'Flight stage interrupted. See the individual attempt records.'}
 } finally {
     if(-not $sim.HasExited){Stop-Process -InputObject $sim}
