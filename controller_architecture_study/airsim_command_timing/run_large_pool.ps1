@@ -1,5 +1,5 @@
 param([Parameter(Mandatory=$true)][string]$Output,
-      [Parameter(Mandatory=$true)][ValidateSet('develop','device','formal','equal-cost')][string]$Stage,
+      [Parameter(Mandatory=$true)][ValidateSet('develop','device','formal','equal-cost','six-develop','six-technical','six-closed')][string]$Stage,
       [switch]$VitisBridge,
       [switch]$RetryEqualCost12)
 $ErrorActionPreference='Stop'
@@ -21,7 +21,7 @@ if($RetryEqualCost12) {
     $flyOptions+=@('--retry-equal-cost-12')
 }
 if($VitisBridge) {
-    if($Stage -ne 'equal-cost'){throw 'VitisBridge is available for the deployed equal-cost binary'}
+    if($Stage -ne 'equal-cost' -and $Stage -notlike 'six-*'){throw 'VitisBridge is unavailable for this stage'}
     $board=@('-o','BatchMode=yes','-b','192.168.77.1','-o','ConnectTimeout=5',
              '-o','HostName=192.168.77.3','-o','HostKeyAlias=192.168.125.185','vitis-vm')
     $flyOptions+=@('--vitis-bridge')
@@ -29,6 +29,10 @@ if($VitisBridge) {
 $status=ssh @board 'ssh -o BatchMode=yes axu3egb "ps; netstat -anu"'
 if($LASTEXITCODE -or $status -match 'pool237_runner|ps_central_admission|ps_obligation|ps_onboard|tail_recovery|benchmark_segments|capacity_replay') { throw 'Board unavailable or busy' }
 $python='F:/Airsim/AirSim/PythonClient/.venv/Scripts/python.exe'
+if($Stage -eq 'six-closed') {
+    & $python -m controller_architecture_study.airsim_command_timing.six_model_flight closed-gate $out
+    if($LASTEXITCODE -or -not (Test-Path -LiteralPath "$out/sim_six_closed.json")) { throw 'Six-model closure gate not met' }
+}
 if($Stage -eq 'device') {
     $device="$out/device"
     if(-not (Test-Path -LiteralPath "$device/replay_freeze.json")) {
@@ -69,6 +73,11 @@ $expected=(Get-FileHash -LiteralPath "$runtime/arm_resources/ps_central_admissio
 $seen=ssh @board "ssh -o BatchMode=yes axu3egb 'sha256sum $binary'"
 if($LASTEXITCODE -or $seen -notlike "$expected *") {throw 'Board executable hash mismatch'}
 $seen | Add-Content -LiteralPath "$out/runtime/board_verify.log"
+if($Stage -like 'six-*' -and -not (Test-Path -LiteralPath "$out/runtime/goldens_board.json")) {
+    $lines=ssh @board "ssh -o BatchMode=yes axu3egb '$binary --six-model-goldens /home/root/board_package_requant18_release001/golden'"
+    if($LASTEXITCODE){throw 'Board golden test failed'}
+    $lines | Set-Content -LiteralPath "$out/runtime/goldens_board.json" -Encoding utf8
+}
 $project=(Resolve-Path -LiteralPath 'controller_architecture_study/results/central_speed_ac_20261210_001/Blocks_speed').Path
 $plugin=(Get-FileHash -LiteralPath "$project/Plugins/AirSim/Binaries/Win64/UE4Editor-AirSim.dll").Hash
 $old=(Get-Content -Raw -LiteralPath 'controller_architecture_study/results/central_bend_severity_20261210_001/plugin_hash.txt').Trim()
@@ -76,7 +85,8 @@ if($plugin -ne $old){throw 'Different contact plugin'}
 $plugin | Set-Content -LiteralPath "$out/runtime/plugin_hash.txt"
 $key=(Get-Date -Format 'yyyyMMdd_HHmmss')
 $log="$out/engine_${Stage}_${key}.log"
-$flag=('"{0}/Blocks.uproject" /Game/FalconEmpty -game -unattended -RenderOffscreen -nosound -ForceLogFlush -ResX=640 -ResY=400 -settings="{0}/diagnostic_settings.json" -abslog="{1}"' -f $project,$log)
+$simSettings=if($Stage -eq 'six-closed'){"$out/sim_six_closed.json"}else{"$project/diagnostic_settings.json"}
+$flag=('"{0}/Blocks.uproject" /Game/FalconEmpty -game -unattended -RenderOffscreen -nosound -ForceLogFlush -ResX=640 -ResY=400 -settings="{2}" -abslog="{1}"' -f $project,$log,$simSettings)
 $sim=Start-Process -PassThru -WindowStyle Hidden -FilePath 'E:/epicGamesStrg/UE_4.27/Engine/Binaries/Win64/UE4Editor.exe' -ArgumentList $flag
 "$Stage $($sim.Id)" | Add-Content -LiteralPath "$out/runtime/blocks.log"
 try {

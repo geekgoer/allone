@@ -40,8 +40,9 @@ def scene(n,shape,level,direction,seed,spread=False,narrow=False):
 
 
 def settings(c,profile,adaptive,dispatch='sigma'):
-    cfg=dict(allowed_models=list(MODELS),local_service_us=SERVICE_US,costs=profile['costs'],
+    cfg=dict(allowed_models=profile.get('allowed_models',list(MODELS)),local_service_us=SERVICE_US,costs=profile['costs'],
              ready_policy='joint18_v1' if adaptive else 'edf',joint_dispatch=dispatch if adaptive else 'edf')
+    if 'allowed_models' in profile:cfg['normalizer_model']=profile['default_model']
     if adaptive:cfg.update(phase_mse=profile['phase_mse'],price_per_100us=profile['price_per_100us'],bends=c['bends'])
     return cfg
 
@@ -66,7 +67,8 @@ def run_case(out,args,client,name,c,config,profile,adaptive=False,dispatch='sigm
             folder.mkdir();write_json(folder/'not_admitted.json',dict(limits,case=c,jobs=jobs))
         return dict(not_admitted=True,**limits)
     if folder.exists():return read(folder/'measurement.json') if (folder/'measurement.json').exists() else dict(error='incomplete first attempt')
-    if not all(r['model'] in MODELS for r in jobs):raise ValueError('job uses an unpermitted model')
+    allowed=profile.get('allowed_models',MODELS)
+    if not all(r['model'] in allowed for r in jobs):raise ValueError('job uses an unpermitted model')
     offset=args.log.stat().st_size
     try:
         fly(args,client,folder,c,jobs,budget,vehicles=tuple(c['vehicles']),
@@ -80,7 +82,7 @@ def run_case(out,args,client,name,c,config,profile,adaptive=False,dispatch='sigm
     s=flight_score(folder,c,profile['costs'])
     if (folder/'result.json').is_file():
         raw=read(folder/'result.json'); req=raw['requests']
-        if any(r['model'] not in MODELS or r.get('inferred_model',r['model']) not in MODELS for r in req):
+        if any(r['model'] not in allowed or r.get('inferred_model',r['model']) not in allowed for r in req):
             raise RuntimeError(f'{folder} selected forbidden model')
         intervals=sorted((r['dpu_api_start_ns']//1000,r['dpu_api_end_ns']//1000) for r in req if 'dpu_api_start_ns' in r)
         starts=[a for a,b in intervals]; blocked=[]
@@ -222,7 +224,7 @@ def qualify_and_formal(out,args,client,profile):
 if __name__=='__main__':
     import airsim
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('stage',choices=('develop','formal','equal-cost'));parser.add_argument('out',type=Path)
+    parser.add_argument('stage',choices=('develop','formal','equal-cost','six-develop','six-technical','six-closed'));parser.add_argument('out',type=Path)
     parser.add_argument('--binary',required=True);parser.add_argument('--log',type=Path,required=True)
     parser.add_argument('--port',type=int,default=41593);parser.add_argument('--vitis-bridge',action='store_true')
     parser.add_argument('--retry-equal-cost-12',action='store_true');a=parser.parse_args()
@@ -236,5 +238,14 @@ if __name__=='__main__':
     if a.stage=='equal-cost':
         from .large_pool_equal_cost import run
         run(a.out,a,client,profile)
+    elif a.stage=='six-develop':
+        from .six_model_flight import develop_six
+        develop_six(a.out,a,client,profile)
+    elif a.stage=='six-technical':
+        from .six_model_flight import supplement_development
+        supplement_development(a.out,a,client,profile)
+    elif a.stage=='six-closed':
+        from .six_model_flight import closed
+        closed(a.out,a,client,profile)
     else:
         (develop if a.stage=='develop' else qualify_and_formal)(a.out,a,client,profile)

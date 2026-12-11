@@ -22,15 +22,21 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     const auto& settings=cfg.at("joint18");
     const auto& costs=settings.at("costs");
     const bool restricted=settings.count("allowed_models")!=0;
+    const bool six_models=settings.count("normalizer_model")!=0;
     std::array<bool,19> allowed{};
     if (restricted) {
         for (int id:settings.at("allowed_models")) {
             require(id>=1 && id<=18 && !allowed[id],"invalid permitted model");
             allowed[id]=true;
         }
-        require(std::count(allowed.begin(),allowed.end(),true)==10 && allowed[8],"invalid ten-model menu");
+        const auto count=std::count(allowed.begin(),allowed.end(),true);
+        if (six_models)
+            require(count==6 && allowed[3] && allowed[16] && allowed[7] && allowed[17] &&
+                    allowed[2] && allowed[6] && settings.at("normalizer_model").get<int>()==16,"invalid six-model menu");
+        else require(count==10 && allowed[8],"invalid ten-model menu");
     } else std::fill(allowed.begin()+1,allowed.end(),true);
-    const int normalizer_id=restricted ? 8 : 5;
+    require(!six_models || restricted,"six-model normalizer requires a restricted menu");
+    const int normalizer_id=six_models ? 16 : restricted ? 8 : 5;
     const int local_window_us=restricted ? settings.at("local_service_us").get<int>() : 6000;
     require(local_window_us>0 && local_window_us<55000,"invalid local service window");
     const auto policy=settings.value("ready_policy",std::string("edf"));

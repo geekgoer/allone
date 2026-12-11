@@ -4,8 +4,10 @@
 #include <chrono>
 #include <fstream>
 #include <iostream>
+#include <queue>
 #include <stdexcept>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 using Json = nlohmann::json;
@@ -34,9 +36,29 @@ int main(int argc, char** argv) {
         std::cout << Json{{"metadata", engine.identity()}, {"clock", "steady_clock_relative_us"}}.dump() << '\n';
         const auto start = Clock::now()+Us(20000);
         const auto time = [&] { return std::chrono::duration_cast<Us>(Clock::now()-start).count(); };
-        for (const auto& job : jobs) {
-            const long ready = job.at("ready_us");
-            std::this_thread::sleep_until(start+Us(ready));
+        const bool edf=plan.value("edf",false);
+        const auto key=[&](std::size_t i) {
+            const auto& j=jobs.at(i);
+            return std::make_tuple(j.at("release_us").get<long>(),j.value("priority",0),
+                                   j.at("ready_us").get<long>(),i);
+        };
+        const auto later=[&](std::size_t a,std::size_t b) {return key(a)>key(b);};
+        std::priority_queue<std::size_t,std::vector<std::size_t>,decltype(later)> queue(later);
+        for (std::size_t next=0;next<jobs.size() || !queue.empty();) {
+            std::size_t id;
+            if (!edf) {
+                id=next++;
+                std::this_thread::sleep_until(start+Us(jobs.at(id).at("ready_us").get<long>()));
+            } else {
+                if (queue.empty())
+                    std::this_thread::sleep_until(start+Us(jobs.at(next).at("ready_us").get<long>()));
+                const auto ready_until=time();
+                while(next<jobs.size() && jobs.at(next).at("ready_us").get<long>()<=ready_until)
+                    queue.push(next++);
+                if (queue.empty()) continue;
+                id=queue.top(); queue.pop();
+            }
+            const auto& job=jobs.at(id);
             const auto begin = time();
             if (begin >= job.at("release_us").get<long>()+55000) {
                 std::cout << Json{{"id",job.at("id")},{"begin_us",begin},{"end_us",begin},{"outcome","expired_before_service"}}.dump() << '\n';

@@ -1163,14 +1163,15 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
             {"requests",rows},{"dpu",dpu.identity()},{"dpu_us",spent},{"order_probe",probe},
             {"period_observation",observation},{"joint18_mode",evaluation},{"joint18_decisions",joint_decisions}};
 }
-Json model_goldens(const std::string& directory) {
-    psdpu::LocalDpu dpu(study_pool);
+Json model_goldens(const std::string& directory, bool six_models=false) {
+    psdpu::LocalDpu dpu(six_models ? "" : study_pool);
     const auto identity=dpu.identity();
     require(identity.at("wire_tag_hex")=="9253dd1fc87f8d7f","wrong resident model release");
     Json result=Json::array();
     for (const auto& model:identity.at("models")) {
         const auto name=model.at("model").get<std::string>();
         const int id=model.at("id").get<int>();
+        if (six_models && id!=3 && id!=16 && id!=7 && id!=17 && id!=2 && id!=6) continue;
         std::ifstream file(directory+"/"+name+".txt");
         require(bool(file),"golden file unavailable");
         std::string line;
@@ -1199,6 +1200,10 @@ int main(int argc,char** argv) {
     try {
         if (argc==3 && std::string(argv[1])=="--whole-model-goldens") {
             std::cout<<model_goldens(argv[2]).dump()<<'\n';
+            return 0;
+        }
+        if (argc==3 && std::string(argv[1])=="--six-model-goldens") {
+            std::cout<<model_goldens(argv[2],true).dump()<<'\n';
             return 0;
         }
         const bool model_tables=argc==2 && std::string(argv[1])=="--whole-model-calendars";

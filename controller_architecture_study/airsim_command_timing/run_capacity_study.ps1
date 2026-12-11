@@ -1,10 +1,15 @@
-param([Parameter(Mandatory=$true)][string]$Output,[string]$BindAddress)
+param([Parameter(Mandatory=$true)][string]$Output,[string]$BindAddress,[switch]$VitisBridge)
 $ErrorActionPreference='Stop'
 Set-Location -LiteralPath (Join-Path $PSScriptRoot '../..')
 $out=(Resolve-Path -LiteralPath $Output).Path
 $ssh=@('-o','BatchMode=yes')
 $scp=@('-o','BatchMode=yes')
 if($BindAddress){$ssh+=@('-b',$BindAddress);$scp+=@('-o',"BindAddress=$BindAddress")}
+if($VitisBridge) {
+    $bridge=@('-o','HostName=192.168.77.3','-o','HostKeyAlias=192.168.125.185')
+    $ssh+=@('-b','192.168.77.1')+$bridge
+    $scp+=@('-o','BindAddress=192.168.77.1')+$bridge
+}
 $snapshot=ssh @ssh vitis-vm 'ssh -o BatchMode=yes axu3egb "ps; netstat -anu; ls /sys/class/dpu /sys/kernel/debug 2>/dev/null || true"'
 if($LASTEXITCODE -ne 0 -or $snapshot -match 'pool237_runner|ps_central_admission|ps_obligation|ps_onboard|tail_recovery|benchmark_segments|capacity_replay') { throw 'Board unavailable or occupied.' }
 $snapshot | Set-Content -Encoding ascii "$out/board_idle.log"
