@@ -62,6 +62,11 @@ def safe_budget(c,rows,p):
 
 def run_case(out,args,client,name,c,config,profile,adaptive=False,dispatch='sigma'):
     folder=out/name; jobs=table(c,config,adaptive); budget,limits=safe_budget(c,jobs,profile)
+    policy=settings(c,profile,adaptive,dispatch)
+    if c.get('fixed_order_calendar'):
+        from .fleet24 import check_calendar
+        policy.update(fixed_order_calendar=True,joint_dispatch='edf')
+        limits=check_calendar(jobs,profile,budget)
     if not limits['feasible']:
         if not folder.exists():
             folder.mkdir();write_json(folder/'not_admitted.json',dict(limits,case=c,jobs=jobs))
@@ -72,7 +77,7 @@ def run_case(out,args,client,name,c,config,profile,adaptive=False,dispatch='sigm
     offset=args.log.stat().st_size
     try:
         fly(args,client,folder,c,jobs,budget,vehicles=tuple(c['vehicles']),
-            joint18=settings(c,profile,adaptive,dispatch),mode='PIPE')
+            joint18=policy,mode='PIPE')
     except Exception as exc:
         folder.mkdir(exist_ok=True);write_json(folder/'failure.json',dict(error=repr(exc)))
     finally:
@@ -224,7 +229,7 @@ def qualify_and_formal(out,args,client,profile):
 if __name__=='__main__':
     import airsim
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('stage',choices=('develop','formal','equal-cost','six-develop','six-technical','six-closed'));parser.add_argument('out',type=Path)
+    parser.add_argument('stage',choices=('develop','formal','equal-cost','six-develop','six-technical','six-closed','six-mirror','six-link'));parser.add_argument('out',type=Path)
     parser.add_argument('--binary',required=True);parser.add_argument('--log',type=Path,required=True)
     parser.add_argument('--port',type=int,default=41593);parser.add_argument('--vitis-bridge',action='store_true')
     parser.add_argument('--retry-equal-cost-12',action='store_true');a=parser.parse_args()
@@ -247,5 +252,8 @@ if __name__=='__main__':
     elif a.stage=='six-closed':
         from .six_model_flight import closed
         closed(a.out,a,client,profile)
+    elif a.stage in ('six-mirror','six-link'):
+        from .fleet24 import fly_stage
+        fly_stage(a.out,a,client,profile)
     else:
         (develop if a.stage=='develop' else qualify_and_formal)(a.out,a,client,profile)

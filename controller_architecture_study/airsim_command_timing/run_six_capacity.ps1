@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][string]$Output,[switch]$BuildOnly)
+param([Parameter(Mandatory=$true)][string]$Output,[switch]$BuildOnly,[switch]$Repeat24)
 $ErrorActionPreference='Stop'
 Set-Location -LiteralPath (Join-Path $PSScriptRoot '../..')
 $out=(Resolve-Path -LiteralPath $Output).Path
@@ -22,6 +22,11 @@ if(-not (Test-Path -LiteralPath "$dir/capacity_replay")) {
 }
 if($BuildOnly){exit 0}
 $python='F:/Airsim/AirSim/PythonClient/.venv/Scripts/python.exe'
+if($Repeat24) {
+    if(-not (Test-Path -LiteralPath "$dir/replay_freeze.json")) {throw 'Missing 24-stream repeat freeze'}
+    & (Join-Path $PSScriptRoot 'run_capacity_study.ps1') -Output $dir -VitisBridge
+    exit $LASTEXITCODE
+}
 & $python -m controller_architecture_study.airsim_command_timing.six_model_device freeze $dir
 if($LASTEXITCODE -ne 0){throw 'Replay input freeze failed'}
 & (Join-Path $PSScriptRoot 'run_capacity_study.ps1') -Output $dir -VitisBridge

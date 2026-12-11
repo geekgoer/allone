@@ -18,11 +18,14 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         Ns dispatch_choice=0, dispatch_start=0;
         int dispatch_count=0;
         bool computed=false, optional=false, active=true;
+        bool retired=false;
     };
     const auto& settings=cfg.at("joint18");
     const auto& costs=settings.at("costs");
     const bool restricted=settings.count("allowed_models")!=0;
     const bool six_models=settings.count("normalizer_model")!=0;
+    const bool calendar=settings.value("fixed_order_calendar",false);
+    require(!calendar || six_models,"fixed-order calendar requires the six-model configuration");
     std::array<bool,19> allowed{};
     if (restricted) {
         for (int id:settings.at("allowed_models")) {
@@ -145,13 +148,13 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                 neighbors[k-1].push_back(i);
             }
         }
-        if (restricted) for (unsigned i=0;i<jobs.size();++i) {
+        if (restricted && !calendar) for (unsigned i=0;i<jobs.size();++i) {
             std::sort(neighbors[i].begin(),neighbors[i].end());
             neighbors[i].insert(std::lower_bound(neighbors[i].begin(),neighbors[i].end(),i),i);
             for (const auto k:neighbors[i]) if (jobs[k].active) reserved_service[i]+=jobs[k].service;
             require(reserved_service[i]<=local_window_us,"baseline exceeds overlapping service window");
         }
-        else for (unsigned i=0;i<jobs.size();++i) {
+        if (!restricted) for (unsigned i=0;i<jobs.size();++i) {
             const int share=6000/int(1+neighbors[i].size());
             jobs[i].service_cap=std::min(jobs[i].service_cap,share);
             for (auto k:neighbors[i]) jobs[k].service_cap=std::min(jobs[k].service_cap,share);
@@ -185,11 +188,28 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         }
     }
     require(required<=budget,"pipeline table exceeds device reservation");
+    typedef fleet24::Time CalendarTime;
+    std::vector<CalendarTime> ends(jobs.size()), rebuild;
+    rebuild.reserve(jobs.size());
+    const auto slot=[&](unsigned i,int service) {
+        const auto& w=jobs[i];
+        const auto r=relative(w.release)/1000;
+        return fleet24::Slot{r+24000,r+freshness/1000-6000,service};
+    };
+    if (calendar) {
+        const auto result=fleet24::check(ends,0,ends.size()-1,0,[&](std::size_t i){
+            return slot(i,jobs[i].active?jobs[i].service:0);
+        },rebuild,false);
+        if (!result.fits) throw std::runtime_error("fixed-order baseline fails task "+std::to_string(result.end+1));
+        ends.swap(rebuild);
+    }
     std::mutex mutex;
     std::condition_variable cv;
     std::vector<Work*> ready(names.size());
     Ns spent=0;
     std::size_t completed=0;
+    std::size_t cursor=0;
+    CalendarTime busy_until=0;
     bool aborted=false;
     std::vector<std::thread> workers;
     for (std::size_t plane=0;plane<layouts.size();++plane) workers.emplace_back([&,plane]{
@@ -226,7 +246,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             if (probe) w.log["gate_decision"]={{"status","missing_matched_receipt"}};
             if (!w.active) {
                 w.log["status"]="unused_opportunity";
-                {std::lock_guard<std::mutex> lock(mutex); ++completed;}
+                {std::lock_guard<std::mutex> lock(mutex); w.retired=true; ++completed;}
                 cv.notify_all();
                 continue;
             }
@@ -390,7 +410,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                                         {
                                             std::lock_guard<std::mutex> lock(mutex);
                                             room=int(budget-required+end.cost);
-                                            if (restricted) {
+                                            if (restricted && !calendar) {
                                                 const auto& e=neighbors[lane[k+2]];
                                                 const auto& m=neighbors[lane[k+1]];
                                                 end_room=mid_room=local_window_us;
@@ -410,16 +430,39 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                                                 outcome="expired_or_unmatched";
                                             else if (pick.calls && (pick.calls==2 || pick.id!=base.id)) {
                                                 const auto& m=pool[pick.id-1];
-                                                required+=pick.cost-end.cost;
-                                                if (restricted) {
-                                                    for (auto x:neighbors[lane[k+2]]) reserved_service[x]+=m.service-end.service;
-                                                    if (pick.calls==2) for (auto x:neighbors[lane[k+1]]) reserved_service[x]+=m.service;
+                                                bool feasible=true;
+                                                if (calendar) {
+                                                    const std::size_t first=cursor, last=lane[k+2];
+                                                    const auto begin=std::max(busy_until,relative(commit)/1000);
+                                                    constexpr std::size_t max_checked=128;
+                                                    if (first>lane[k+1] || last-first>=max_checked) feasible=false;
+                                                    else {
+                                                        const auto result=fleet24::check(ends,first,last,begin,[&](std::size_t i){
+                                                            if (i-first==max_checked) return fleet24::Slot{0,0,1};
+                                                            const auto& j=jobs[i];
+                                                            const auto p=i==last || (i==lane[k+1] && pick.calls==2)?m.service:
+                                                                j.active?j.service:0;
+                                                            return slot(i,p);
+                                                        },rebuild);
+                                                        feasible=result.fits && now()+ms<mid.release && now()-started<ms;
+                                                        w.log["calendar_checked"]=rebuild.size();
+                                                        if (feasible) std::copy(rebuild.begin(),rebuild.end(),ends.begin()+first);
+                                                    }
                                                 }
-                                                end.model=m.id; end.cost=m.api; end.service=m.service;
-                                                if (pick.calls==2) {
-                                                    mid.active=true; mid.model=m.id; mid.cost=m.api; mid.service=m.service;
+                                                if (feasible) {
+                                                    required+=pick.cost-end.cost;
+                                                    if (restricted && !calendar) {
+                                                        for (auto x:neighbors[lane[k+2]]) reserved_service[x]+=m.service-end.service;
+                                                        if (pick.calls==2) for (auto x:neighbors[lane[k+1]]) reserved_service[x]+=m.service;
+                                                    }
+                                                    end.model=m.id; end.cost=m.api; end.service=m.service;
+                                                    if (pick.calls==2) {
+                                                        mid.active=true; mid.model=m.id; mid.cost=m.api; mid.service=m.service;
+                                                    }
+                                                    outcome="installed";
+                                                } else {
+                                                    outcome="calendar_rejected";
                                                 }
-                                                outcome="installed";
                                             } else if (pick.calls) outcome="keep";
                                         }
                                         for (auto* changed:{&mid,&end}) if (changed->active) {
@@ -449,6 +492,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             }
             {
                 std::lock_guard<std::mutex> lock(mutex);
+                w.retired=true;
                 ++completed;
             }
             cv.notify_all();
@@ -462,6 +506,11 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             for (auto& w:ready) if (w) {
                 if (!next || (policy!="fifo" ? std::tie(w->cutoff,w->ready,w->tag)<std::tie((*next)->cutoff,(*next)->ready,(*next)->tag)
                                            : std::tie(w->ready,w->tag)<std::tie((*next)->ready,(*next)->tag))) next=&w;
+            }
+            if (calendar) {
+                while (cursor<jobs.size() && jobs[cursor].retired) ++cursor;
+                next=nullptr;
+                if (cursor<jobs.size()) for (auto& w:ready) if (w==&jobs[cursor]) next=&w;
             }
             if (!next) { cv.wait(lock); continue; }
             std::array<joint_policy::Ready,3> group{};
@@ -480,7 +529,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                 count=int(full.size());
                 edf_tag=(*next)->tag;
                 decision_start=now();
-                if (joint && dispatch_mode=="sigma" && count>1)
+                if (joint && !calendar && dispatch_mode=="sigma" && count>1)
                     next=&ready[joint_policy::dispatch_bounded(full,decision_start/1000)];
                 if (count>1) for (const auto& r:full) {
                     const auto& job=*ready[r.owner];
@@ -503,6 +552,10 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             const auto decision_cost=dispatch_audit ? now()-decision_start : 0;
             auto& w=**next;
             *next=nullptr;
+            if (calendar) {
+                ++cursor;
+                busy_until=relative(now())/1000+w.service;
+            }
             lock.unlock();
             w.log["dispatch_ns"]=relative(now());
             if (joint || restricted) {

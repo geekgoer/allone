@@ -135,6 +135,7 @@ def audit_development(out,technical=False):
         by_dir[row['direction']][row['key']]=r
     results={}
     for direction,rr in by_dir.items():
+        if not rr:continue
         pairs={}
         for k,a,b in (('repeat','rate','rate_repeat'),('rate','low','rate'),('model','rate','model')):
             first,second=rr[a],rr[b]

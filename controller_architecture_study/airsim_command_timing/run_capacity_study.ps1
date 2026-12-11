@@ -39,7 +39,8 @@ foreach($name in $names) {
         throw "Preserved incomplete first attempt already exists for $name"
     }
     Write-Output "REPLAY $name"
-    ssh @ssh vitis-vm "ssh -o BatchMode=yes axu3egb 'cd $install && ./capacity_replay raw237.bin $name.json > $name.jsonl 2> $name.stderr'"
+    $recordFlag=if($name -match '_buffered\d+$'){' --buffered'}else{''}
+    ssh @ssh vitis-vm "ssh -o BatchMode=yes axu3egb 'cd $install && ./capacity_replay raw237.bin $name.json$recordFlag > $name.jsonl 2> $name.stderr'"
     $code=$LASTEXITCODE
     ssh @ssh vitis-vm "cd $hostBuild && scp -o BatchMode=yes axu3egb:$install/$name.jsonl axu3egb:$install/$name.stderr ."
     if($LASTEXITCODE -eq 0) {

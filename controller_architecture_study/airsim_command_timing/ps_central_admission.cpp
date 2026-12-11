@@ -129,6 +129,7 @@ bool read_sample(rpc::client& rpc, const std::string& vehicle, std::uint64_t exp
 #include "joint_duel.hpp"
 #endif
 #ifdef FALCON_RESOURCE_PIPELINE
+#include "fleet24_calendar.hpp"
 #include "resource_pipeline.hpp"
 #endif
 
