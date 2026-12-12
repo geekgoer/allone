@@ -13,24 +13,42 @@ if($VitisBridge) {
 $snapshot=ssh @ssh vitis-vm 'ssh -o BatchMode=yes axu3egb "ps; netstat -anu; ls /sys/class/dpu /sys/kernel/debug 2>/dev/null || true"'
 if($LASTEXITCODE -ne 0 -or $snapshot -match 'pool237_runner|ps_central_admission|ps_obligation|ps_onboard|tail_recovery|benchmark_segments|capacity_replay') { throw 'Board unavailable or occupied.' }
 $snapshot | Set-Content -Encoding ascii "$out/board_idle.log"
-$hostBuild=(Get-Content -Raw -LiteralPath "$out/build_host.txt").Trim()
+$manifest=Get-Content -Raw -LiteralPath "$out/replay_freeze.json"|ConvertFrom-Json
+$hostBuild=if($manifest.private_staging){
+    $temp=(ssh @ssh vitis-vm 'mktemp -d /tmp/tcs_capacity_replay_XXXXXX').Trim()
+    if($LASTEXITCODE){throw 'Private Vitis staging allocation failed.'}
+    $temp | Set-Content -Encoding ascii "$out/build_host_used.txt"
+    $temp
+}else{(Get-Content -Raw -LiteralPath "$out/build_host.txt").Trim()}
 if($hostBuild -notmatch '^/tmp/tcs_capacity_replay_[A-Za-z0-9]+$') { throw 'Unexpected Vitis replay build directory.' }
 $install=(ssh @ssh vitis-vm 'ssh -o BatchMode=yes axu3egb "mktemp -d /home/root/tcs_capacity_replay_XXXXXX"').Trim()
 if($LASTEXITCODE -ne 0 -or $install -notmatch '^/home/root/tcs_capacity_replay_[A-Za-z0-9]+$') { throw 'Board replay directory allocation failed.' }
 $install | Set-Content -Encoding ascii "$out/board_path.txt"
-$names=(Get-Content -Raw -LiteralPath "$out/replay_freeze.json" | ConvertFrom-Json).scenarios.psobject.Properties.Name
+$names=$manifest.scenarios.psobject.Properties.Name
 $local=@("$out/raw237.bin") + @($names | ForEach-Object { "$out/$_.json" })
+if($manifest.private_staging){$local+=@("$out/SHA256SUMS.txt","$out/capacity_replay")}
 $exe=Get-FileHash -LiteralPath "$out/capacity_replay"
 $expected=$exe.Hash.ToLowerInvariant()
 & scp @scp @local "vitis-vm:$hostBuild/"
 if($LASTEXITCODE -ne 0) { throw 'Vitis input upload failed.' }
 $files=@('capacity_replay','SHA256SUMS.txt','raw237.bin') + @($names | ForEach-Object { "$_.json" })
 if($names -match '[^a-z0-9_]') { throw 'Unexpected scenario name.' }
+$reusable=$manifest.reuse_board_binary
+if($reusable){
+    if($reusable -notmatch '^/home/root/tcs_capacity_replay_[A-Za-z0-9]+$'){throw 'Unexpected replay reuse directory.'}
+    $files=$files|Where-Object {$_ -ne 'capacity_replay'}
+    ssh @ssh vitis-vm "ssh -o BatchMode=yes axu3egb 'ln $reusable/capacity_replay $install/capacity_replay'"
+    if($LASTEXITCODE){throw 'Board replay binary could not be linked.'}
+}
 ssh @ssh vitis-vm "cd $hostBuild && sha256sum -c SHA256SUMS.txt && scp -p -o BatchMode=yes $($files -join ' ') axu3egb:$install/"
 if($LASTEXITCODE -ne 0) { throw 'Board deployment failed.' }
 $actual=ssh @ssh vitis-vm "ssh -o BatchMode=yes axu3egb 'sha256sum $install/capacity_replay'"
 if($LASTEXITCODE -ne 0 -or $actual -cnotlike "$expected *") { throw 'Board binary hash mismatch.' }
 $actual | Set-Content -Encoding ascii "$out/board_binary_verify.txt"
+if(-not $reusable){
+    ssh @ssh vitis-vm "ssh -o BatchMode=yes axu3egb 'chmod u+x $install/capacity_replay'"
+    if($LASTEXITCODE){throw 'Board replay binary could not be marked executable.'}
+}
 foreach($name in $names) {
     if (Test-Path -LiteralPath "$out/$name.jsonl") {
         $done = Test-Path -LiteralPath "$out/exit_codes.txt"

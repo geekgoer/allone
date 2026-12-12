@@ -19,6 +19,8 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         int dispatch_count=0;
         bool computed=false, optional=false, active=true;
         bool retired=false;
+        Ns proposal_sample=0, proposal_adopted=0, proposed_at=0;
+        double rate_score=0.;
     };
     const auto& settings=cfg.at("joint18");
     const auto& costs=settings.at("costs");
@@ -26,6 +28,8 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     const bool six_models=settings.count("normalizer_model")!=0;
     const bool calendar=settings.value("fixed_order_calendar",false);
     require(!calendar || six_models,"fixed-order calendar requires the six-model configuration");
+    const bool rotate=settings.count("rate_quota")!=0;
+    require(!rotate || calendar,"rate rotation requires ordered admission");
     std::array<bool,19> allowed{};
     if (restricted) {
         for (int id:settings.at("allowed_models")) {
@@ -119,6 +123,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         require(plane<layouts.size(),"invalid pipeline owner");
         w.model=row.at("model");
         require(w.model>=1 && w.model<=18 && allowed[w.model],"unpermitted pipeline model");
+        require(!rotate || w.model==16,"rate rotation uses only model 16");
         w.cost=costs.at(std::to_string(w.model)).at("api_us");
         w.service=(joint || patch) ? pools[0].at(w.model-1).service :
             restricted ? costs.at(std::to_string(w.model)).at("service_us").get<int>()+80 : w.cost;
@@ -210,6 +215,28 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     std::size_t completed=0;
     std::size_t cursor=0;
     CalendarTime busy_until=0;
+    struct RateGroup {
+        std::vector<unsigned> slots;
+        Ns freeze=0;
+        int quota=0;
+        bool decided=false;
+    };
+    constexpr int group_ms=24;
+    constexpr int groups_per_epoch=(180+group_ms-1)/group_ms;
+    const auto rate_group_index=[&](Ns release) {
+        const auto t=relative(release)/ms;
+        return std::size_t(t/180)*groups_per_epoch+(t%180)/group_ms;
+    };
+    std::vector<RateGroup> group_at((std::size_t(horizon/(180*ms))+1)*groups_per_epoch);
+    if (rotate) for (unsigned i=0;i<jobs.size();++i) if (jobs[i].optional) {
+        const auto bucket=rate_group_index(jobs[i].release);
+        auto& group=group_at[bucket];
+        if (group.slots.empty()) {
+            group.freeze=jobs[i].release-55*ms;
+            group.quota=settings.at("rate_quota").value(std::to_string(bucket),0);
+        }
+        group.slots.push_back(i);
+    }
     bool aborted=false;
     std::vector<std::thread> workers;
     for (std::size_t plane=0;plane<layouts.size();++plane) workers.emplace_back([&,plane]{
@@ -244,6 +271,55 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             const bool probe=patch && names[plane]==gate_patch.at("vehicle").get<std::string>() &&
                              relative(w.release)/ms==gate_patch.at("probe_ms").get<Ns>();
             if (probe) w.log["gate_decision"]={{"status","missing_matched_receipt"}};
+            if (rotate && w.optional) {
+                auto& group=group_at[rate_group_index(w.release)];
+                until(group.freeze);
+                std::lock_guard<std::mutex> lock(mutex);
+                if (!group.decided) {
+                    group.decided=true;
+                    const auto started=now();
+                    std::vector<unsigned> ranked;
+                    for (const auto i:group.slots) {
+                        const auto& job=jobs[i];
+                        if (job.proposal_sample && job.proposed_at<=group.freeze &&
+                            started-job.proposal_sample<=freshness && started+ms<job.release &&
+                            job.release+55*ms<=job.proposal_adopted+250*ms)
+                            ranked.push_back(i);
+                    }
+                    std::sort(ranked.begin(),ranked.end(),[&](unsigned a,unsigned b){
+                        return std::make_tuple(-jobs[a].rate_score,jobs[a].release,a)<
+                               std::make_tuple(-jobs[b].rate_score,jobs[b].release,b);
+                    });
+                    int filled=0;
+                    for (const auto i:ranked) {
+                        auto& job=jobs[i];
+                        const char* outcome="quota";
+                        if (filled<group.quota) {
+                            const auto begin=std::max(busy_until,relative(now())/1000);
+                            outcome="calendar_or_budget";
+                            if (i>=cursor && i-cursor<128 && required+job.cost<=budget && now()-started<ms) {
+                                const auto result=fleet24::check(ends,cursor,i,begin,[&](std::size_t k){
+                                    if (k-cursor==128) return fleet24::Slot{0,0,1};
+                                    return slot(k,k==i || jobs[k].active?jobs[k].service:0);
+                                },rebuild);
+                                if (result.fits && now()+ms<job.release && now()-started<ms) {
+                                    std::copy(rebuild.begin(),rebuild.end(),ends.begin()+cursor);
+                                    job.active=true; ++filled; required+=job.cost;
+                                    job.log["period_ms"]=90;
+                                    outcome="installed";
+                                }
+                            }
+                        }
+                        job.log["rate_selection"]=outcome;
+                    }
+                    Json visible=Json::array();
+                    for (auto i:ranked) visible.push_back(jobs[i].tag);
+                    jobs[group.slots.front()].log["rate_group"]={{"frozen_ns",relative(group.freeze)},
+                        {"budget",group.quota},{"filled",filled},{"eligible",visible},{"elapsed_us",(now()-started)/1000}};
+                    for (auto i:group.slots) if (!jobs[i].log.count("rate_selection"))
+                        jobs[i].log["rate_selection"]="state_missing_or_stale";
+                }
+            }
             if (!w.active) {
                 w.log["status"]="unused_opportunity";
                 {std::lock_guard<std::mutex> lock(mutex); w.retired=true; ++completed;}
@@ -396,7 +472,21 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                                             {"ey_m",ey},{"slope_mps",slope},{"projected_gate_y_m",projected},{"eta_s",eta},
                                             {"model",pick.id},{"calls",pick.calls},{"mid_tag",mid.tag},{"end_tag",end.tag}};
                                     }
-                                    if (joint && !w.optional && k+2<lane.size() && clock.latest(s.adopted)<=w.cutoff) {
+                                    if (rotate && !w.optional && k+1<lane.size() && jobs[lane[k+1]].optional &&
+                                        clock.latest(s.adopted)<=w.cutoff) {
+                                        const auto state=describe(s);
+                                        const double drift=state.second*.180/.08;
+                                        std::lock_guard<std::mutex> lock(mutex);
+                                        auto& mid=jobs[lane[k+1]];
+                                        mid.proposed_at=now();
+                                        mid.proposal_sample=clock.earliest(s.stamp);
+                                        mid.proposal_adopted=clock.earliest(s.adopted);
+                                        mid.rate_score=.75*drift*drift-price*mid.cost/100.;
+                                        mid.log["rate_proposal"]={{"anchor",w.tag},{"gain",mid.rate_score},
+                                            {"growth_mps",state.second},{"group",state.first},
+                                            {"visible_ns",relative(mid.proposed_at)},{"sample_ns",relative(mid.proposal_sample)}};
+                                    }
+                                    if (joint && !rotate && !w.optional && k+2<lane.size() && clock.latest(s.adopted)<=w.cutoff) {
                                         const auto started=now();
                                         const auto state=describe(s);
                                         auto& mid=jobs[lane[k+1]];

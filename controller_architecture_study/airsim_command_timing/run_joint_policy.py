@@ -70,6 +70,20 @@ def score(folder):
                     raise ValueError('invalid target identity')
                 expected[tag]=d['model']
                 edits.append(tag)
+    if 'rate_quota' in cfg['joint18']:
+        rate_tags={j['tag'] for j in rows if j.get('rate_selection')=='installed'}
+        admitted=set()
+        for j in rows:
+            group=j.get('rate_group')
+            if not group:continue
+            chosen=rate_tags.intersection(group['eligible'])
+            if len(chosen)!=group['filled'] or len(chosen)>group['budget'] or admitted&chosen:
+                raise ValueError('rate allocation differs from accepted quota')
+            admitted.update(chosen)
+        if admitted!=rate_tags or any(not planned[tag-1].get('optional') for tag in admitted):
+            raise ValueError('rate allocation was not reserved')
+        expected.update((tag,planned[tag-1]['model']) for tag in admitted)
+        edits.extend(sorted(admitted))
     journals={name:{ev['id']:ev for ev in a['events']} for name,a in audit.items()
               if a.get('enabled') and a.get('vehicle')==name}
     adopted={}

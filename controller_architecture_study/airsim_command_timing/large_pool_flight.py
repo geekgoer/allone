@@ -60,30 +60,46 @@ def safe_budget(c,rows,p):
     return us,dict(reserved_us=total,max_neighbor_service_us=peak,feasible=total<=us and peak<=SERVICE_US)
 
 
+def job_grid(c,config,adaptive):
+    if 'rate_fixed_members' in c:
+        members=set(c['rate_fixed_members'])
+        return [dict(j,optional=False,period_ms=90 if j['vehicle'] in members else 180)
+              for j in table(c,config,True) if not j.get('optional') or j['vehicle'] in members]
+    return table(c,config,adaptive)
+
+
 def run_case(out,args,client,name,c,config,profile,adaptive=False,dispatch='sigma'):
-    folder=out/name; jobs=table(c,config,adaptive); budget,limits=safe_budget(c,jobs,profile)
+    folder=out/name
+    jobs=job_grid(c,config,adaptive)
+    budget,limits=safe_budget(c,jobs,profile)
     policy=settings(c,profile,adaptive,dispatch)
     if c.get('fixed_order_calendar'):
         from .fleet24 import check_calendar
         policy.update(fixed_order_calendar=True,joint_dispatch='edf')
         limits=check_calendar(jobs,profile,budget)
+    if 'rate_quota' in c:policy['rate_quota']=c['rate_quota']
     if not limits['feasible']:
         if not folder.exists():
             folder.mkdir();write_json(folder/'not_admitted.json',dict(limits,case=c,jobs=jobs))
         return dict(not_admitted=True,**limits)
-    if folder.exists():return read(folder/'measurement.json') if (folder/'measurement.json').exists() else dict(error='incomplete first attempt')
+    if (folder/'measurement.json').exists():return read(folder/'measurement.json')
     allowed=profile.get('allowed_models',MODELS)
     if not all(r['model'] in allowed for r in jobs):raise ValueError('job uses an unpermitted model')
-    offset=args.log.stat().st_size
-    try:
-        fly(args,client,folder,c,jobs,budget,vehicles=tuple(c['vehicles']),
-            joint18=policy,mode='PIPE')
-    except Exception as exc:
-        folder.mkdir(exist_ok=True);write_json(folder/'failure.json',dict(error=repr(exc)))
-    finally:
-        write_json(folder/'contact.json',dict(events=contact_journal(args.log,offset)))
-        with args.log.open('rb') as stream:
-            stream.seek(offset); (folder/'contact.log').write_bytes(stream.read())
+    if folder.exists():
+        if 'rate_quota' not in policy or not all((folder/f).exists() for f in (
+                'result.json','adoption_audit.json','tracks.json','contact.json')):
+            return dict(error='incomplete first attempt')
+    else:
+        offset=args.log.stat().st_size
+        try:
+            fly(args,client,folder,c,jobs,budget,vehicles=tuple(c['vehicles']),
+                joint18=policy,mode='PIPE')
+        except Exception as exc:
+            folder.mkdir(exist_ok=True);write_json(folder/'failure.json',dict(error=repr(exc)))
+        finally:
+            write_json(folder/'contact.json',dict(events=contact_journal(args.log,offset)))
+            with args.log.open('rb') as stream:
+                stream.seek(offset); (folder/'contact.log').write_bytes(stream.read())
     s=flight_score(folder,c,profile['costs'])
     if (folder/'result.json').is_file():
         raw=read(folder/'result.json'); req=raw['requests']
@@ -229,7 +245,7 @@ def qualify_and_formal(out,args,client,profile):
 if __name__=='__main__':
     import airsim
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('stage',choices=('develop','formal','equal-cost','six-develop','six-technical','six-closed','six-mirror','six-link'));parser.add_argument('out',type=Path)
+    parser.add_argument('stage',choices=('develop','formal','equal-cost','six-develop','six-technical','six-closed','six-mirror','six-link','six-rate16'));parser.add_argument('out',type=Path)
     parser.add_argument('--binary',required=True);parser.add_argument('--log',type=Path,required=True)
     parser.add_argument('--port',type=int,default=41593);parser.add_argument('--vitis-bridge',action='store_true')
     parser.add_argument('--retry-equal-cost-12',action='store_true');a=parser.parse_args()
@@ -255,5 +271,8 @@ if __name__=='__main__':
     elif a.stage in ('six-mirror','six-link'):
         from .fleet24 import fly_stage
         fly_stage(a.out,a,client,profile)
+    elif a.stage=='six-rate16':
+        from .model16_flights import fly_rate
+        fly_rate(a.out,a,client,profile)
     else:
         (develop if a.stage=='develop' else qualify_and_formal)(a.out,a,client,profile)
