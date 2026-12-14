@@ -185,7 +185,7 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
         cfg['joint18']=joint18
     synchronized='route_finish_ms' in case
     resume45=getattr(args,'gust45_continue',False)
-    trial_id=getattr(args,'trial_nonce',folder.name) if getattr(args,'stage',None)=='six-gust45' else None
+    trial_id=getattr(args,'trial_nonce',folder.name) if getattr(args,'stage',None) in ('six-gust45','six-gate-risk') else None
     if trial_id:cfg['trial_id']=trial_id
     if synchronized:
         cfg.update(speed_study=True,route_finish_ms=case['route_finish_ms'])

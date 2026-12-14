@@ -90,6 +90,25 @@ def score(folder):
                 raise ValueError('elastic rate allocation exceeds the whole-flight policy')
         expected.update((tag,planned[tag-1]['model']) for tag in admitted)
         edits.extend(sorted(admitted))
+    if 'gate_risk' in cfg['joint18']:
+        for j in rows:
+            d=j.get('risk_decision',{})
+            if d.get('status')!='installed':
+                continue
+            arm=d['selected_action']
+            if arm not in (1,2,3,4,5):
+                raise ValueError('unrecognized gate-risk action')
+            window=planned[j['tag']-1]['risk_window']
+            if (d['mid_tag'],d['second_tag'])!=(window['mid']+1,window['second']+1):
+                raise ValueError('gate-risk commitment moved outside its reserved window')
+            tags=([j['tag'],d['second_tag']] if arm in (2,3,4,5) else [])
+            if arm in (1,4,5):
+                tags.append(d['mid_tag'])
+            model=3 if arm in (2,4) else 7 if arm in (3,5) else 16
+            if model!=d['selected_model'] or any(tag in edits or rows[tag-1].get('risk_application')!=j['tag'] for tag in tags):
+                raise ValueError('gate-risk edit identity mismatch')
+            expected.update((tag,model) for tag in tags)
+            edits.extend(tags)
     journals={name:{ev['id']:ev for ev in a['events']} for name,a in audit.items()
               if a.get('enabled') and a.get('vehicle')==name}
     adopted={}

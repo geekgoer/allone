@@ -102,7 +102,8 @@ def nz(path):
     return [json.loads(s) for s in path.read_text(encoding='utf-8').splitlines()] if path.exists() else []
 
 
-def run_board(out, host, port, capture_requests=capture, finish=None, ssh_options=()):
+def run_board(out, host, port, capture_requests=capture, finish=None, ssh_options=(),
+              *, private_directory='tcs_joint18_stage2'):
     import shlex
 
     def command(script):
@@ -126,7 +127,9 @@ def run_board(out, host, port, capture_requests=capture, finish=None, ssh_option
     if len(artifacts) != 3 or any(row.split()[0]!=digest(BUNDLE/f)
                                   for row, f in zip(artifacts, files)):
         raise RuntimeError('resident board release checksums differ')
-    work = remote('mktemp -d /home/root/tcs_joint18_stage2_XXXXXX').strip()
+    if private_directory not in ('tcs_joint18_stage2','route_b_sched_bench'):
+        raise ValueError('unexpected board work directory prefix')
+    work = remote(f'mktemp -d /home/root/{private_directory}_XXXXXX').strip()
     (out / f'board_service_{prefix}.txt').write_text(work+'\n', encoding='utf-8')
     script = (f'cd {shlex.quote(work)} || exit 1; {base}/pool237_runner serve --port {port} '
               f'--inputs {base}/inputs_raw.txt --warmup 100 --out phase & '

@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][string]$Output,[string]$BindAddress,[switch]$VitisBridge)
+param([Parameter(Mandatory=$true)][string]$Output,[string]$BindAddress,[switch]$VitisBridge,[switch]$RouteBScheduler)
 $ErrorActionPreference='Stop'
 Set-Location -LiteralPath (Join-Path $PSScriptRoot '../..')
 $out=(Resolve-Path -LiteralPath $Output).Path
@@ -21,8 +21,9 @@ $hostBuild=if($manifest.private_staging){
     $temp
 }else{(Get-Content -Raw -LiteralPath "$out/build_host.txt").Trim()}
 if($hostBuild -notmatch '^/tmp/tcs_capacity_replay_[A-Za-z0-9]+$') { throw 'Unexpected Vitis replay build directory.' }
-$install=(ssh @ssh vitis-vm 'ssh -o BatchMode=yes axu3egb "mktemp -d /home/root/tcs_capacity_replay_XXXXXX"').Trim()
-if($LASTEXITCODE -ne 0 -or $install -notmatch '^/home/root/tcs_capacity_replay_[A-Za-z0-9]+$') { throw 'Board replay directory allocation failed.' }
+$prefix=if($RouteBScheduler){'route_b_sched_replay'}else{'tcs_capacity_replay'}
+$install=(ssh @ssh vitis-vm "ssh -o BatchMode=yes axu3egb 'mktemp -d /home/root/${prefix}_XXXXXX'").Trim()
+if($LASTEXITCODE -ne 0 -or $install -notmatch "^/home/root/${prefix}_[A-Za-z0-9]+$") { throw 'Board replay directory allocation failed.' }
 $install | Set-Content -Encoding ascii "$out/board_path.txt"
 $names=$manifest.scenarios.psobject.Properties.Name
 $local=@("$out/raw237.bin") + @($names | ForEach-Object { "$out/$_.json" })

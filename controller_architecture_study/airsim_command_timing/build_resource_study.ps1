@@ -16,7 +16,7 @@ if ($LASTEXITCODE -ne 0 -or $w -notmatch '^/tmp/tcs_joint18_resources_[A-Za-z0-9
 $w | Set-Content -Encoding ascii -LiteralPath "$o/build_host_path.txt"
 $names=@('ps_central_admission.cpp','joint_live.hpp','joint_calendar.hpp','deferred_recheck.hpp',
          'build_ps_central_admission.sh','joint_calendar_test.cpp')
-if ($Pipeline) { $names+= @('resource_pipeline.hpp','joint_policy.hpp','fleet24_calendar.hpp') }
+if ($Pipeline) { $names+= @('resource_pipeline.hpp','joint_policy.hpp','fleet24_calendar.hpp','gate_risk_policy.hpp') }
 $files=$names | ForEach-Object { Join-Path $PSScriptRoot $_ }
 & scp -o BatchMode=yes @net @files ("vitis-vm:"+$w+"/")
 if ($LASTEXITCODE -ne 0) { throw 'Source upload failed' }

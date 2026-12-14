@@ -18,19 +18,23 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         Ns dispatch_choice=0, dispatch_start=0;
         int dispatch_count=0;
         bool computed=false, optional=false, active=true;
-        bool retired=false;
+        bool retired=false, dispatched=false;
         Ns proposal_sample=0, proposal_latest=0, proposal_adopted=0, proposed_at=0;
         std::uint64_t proposal_version=0;
         std::size_t owner=0;
         bool rate_core=false, rate_candidate=false;
         int rate_gate=0;
         double rate_score=0., rate_bound=-1.;
+        int risk_index=-1;
     };
     const auto& settings=cfg.at("joint18");
     const auto& costs=settings.at("costs");
     const bool restricted=settings.count("allowed_models")!=0;
     const bool six_models=settings.count("normalizer_model")!=0;
     const bool calendar=settings.value("fixed_order_calendar",false);
+    const bool risk=settings.count("gate_risk")!=0;
+    const auto risk_spec=settings.value("gate_risk",Json::object());
+    require(!risk || calendar,"gate risk requires the fixed-order calendar");
     require(!calendar || six_models,"fixed-order calendar requires the six-model configuration");
     const bool rotate=settings.count("rate_quota")!=0;
     const bool elastic=settings.count("rate_elastic")!=0;
@@ -55,6 +59,11 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     } else std::fill(allowed.begin()+1,allowed.end(),true);
     require(!six_models || restricted,"six-model normalizer requires a restricted menu");
     const int normalizer_id=six_models ? 16 : restricted ? 8 : 5;
+    std::array<bool,19> trial_models=allowed;
+    if (risk) {
+        trial_models.fill(false);
+        for (int id:{16,3,7}) trial_models[id]=allowed[id];
+    }
     const int local_window_us=restricted ? settings.at("local_service_us").get<int>() : 6000;
     require(local_window_us>0 && local_window_us<55000,"invalid local service window");
     const auto policy=settings.value("ready_policy",std::string("edf"));
@@ -71,10 +80,12 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     std::array<joint_policy::Pool,6> pools{};
     std::vector<f::Trajectory> guides;
     double price=0.;
+    if (joint || patch || risk) {
+        for (const auto& layout:cfg.at("layouts")) guides.push_back(f::Trajectory::from_layout(layout));
+    }
     if (joint || patch) {
         price=settings.at("price_per_100us");
         require(std::isfinite(price) && price>0.,"invalid joint price");
-        for (const auto& layout:cfg.at("layouts")) guides.push_back(f::Trajectory::from_layout(layout));
         int group=0;
         for (const std::string phase:{"straight","entry","exit"}) for (const std::string trend:{"other","outward"}) {
             const auto& errors=settings.at("phase_mse").at(phase+"/"+trend);
@@ -135,7 +146,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         const auto plane=std::size_t(std::find(names.begin(),names.end(),row.at("vehicle").get<std::string>())-names.begin());
         require(plane<layouts.size(),"invalid pipeline owner");
         w.model=row.at("model");
-        require(w.model>=1 && w.model<=18 && allowed[w.model],"unpermitted pipeline model");
+        require(w.model>=1 && w.model<=18 && trial_models[w.model],"unpermitted pipeline model");
         require((!rotate && !elastic) || w.model==16,"rate rotation uses only model 16");
         w.cost=costs.at(std::to_string(w.model)).at("api_us");
         w.service=(joint || patch) ? pools[0].at(w.model-1).service :
@@ -155,7 +166,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                     w.optional==(w.rate_candidate || role=="outside"),"invalid elastic slot role");
             rate_used+=w.rate_core;
         }
-        require(joint || patch || !w.optional,"optional releases require adaptation");
+        require(joint || patch || risk || !w.optional,"optional releases require adaptation");
         w.active=!w.optional;
         w.release=origin+row.at("release_ms").get<Ns>()*ms;
         w.tag=i+1;
@@ -221,7 +232,8 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     }
     require(required<=budget,"pipeline table exceeds device reservation");
     require(!elastic || rate_used<=rate_limit,"protected midpoints exceed whole-flight rate budget");
-    if (!trial_id.empty()) require(required/costs.at("16").at("api_us").get<int>()<=6389,"flight count budget exceeded");
+    if (!trial_id.empty() && !risk) require(required/costs.at("16").at("api_us").get<int>()<=6389,"flight count budget exceeded");
+    if (risk) require(budget<=12969670,"gate-risk API budget exceeded");
     typedef fleet24::Time CalendarTime;
     std::vector<CalendarTime> ends(jobs.size()), rebuild;
     rebuild.reserve(jobs.size());
@@ -270,6 +282,197 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         if (rotate || jobs[i].rate_candidate) group.slots.push_back(i);
     }
     bool aborted=false;
+    struct RiskOption {
+        unsigned first, mid, second;
+        int gate;
+        gate_risk::Frame frame;
+        std::string key;
+        Sample sample{};
+        Ns visible=0;
+    };
+    struct RiskBatch {
+        Ns freeze=0;
+        bool decided=false;
+        std::vector<unsigned> indices;
+    };
+    std::vector<RiskOption> risk_options;
+    std::vector<RiskBatch> risk_batches;
+    std::vector<unsigned> risk_membership;
+    std::vector<double> current_risk(names.size(),1e6);
+    std::vector<Ns> current_risk_until(names.size(),0);
+    const auto risk_enabled=risk_spec.value("enable",false);
+    const auto risk_order=risk_spec.value("dispatch",false);
+    const auto risk_method=risk_spec.value("method",std::string("current"));
+    const auto risk_pad=risk_spec.value("pad_m",0.);
+    const auto risk_threshold=risk_spec.value("threshold_m",-1.);
+    const auto risk_effects=risk_spec.value("effects",Json::object());
+    const auto risk_coeff=risk_spec.value("coefficients",Json::object());
+    const auto triple=[](const Json& value) {
+        return std::array<double,3>{{value.at(0),value.at(1),value.at(2)}};
+    };
+    if (risk) for (unsigned i=0;i<table.size();++i) {
+        const auto& row=table[i];
+        if (!row.count("risk_window")) continue;
+        const auto& opt=row.at("risk_window");
+        const unsigned mid=opt.at("mid"), second=opt.at("second");
+        const int gate=opt.at("gate");
+        auto& w=jobs[i];
+        require(risk_enabled && i<mid && mid<second && second<jobs.size() &&
+                jobs[mid].optional && !w.optional && !jobs[second].optional &&
+                w.model==16 && jobs[mid].model==16 && jobs[second].model==16 &&
+                w.owner==jobs[mid].owner && w.owner==jobs[second].owner &&
+                jobs[mid].release==w.release+90*ms && jobs[second].release==w.release+180*ms &&
+                gate>=1 && gate<=3,"invalid gate risk edit");
+        gate_risk::Frame frame{triple(opt.at("center")),opt.at("nx"),opt.at("ny"),opt.at("half_width"),
+                               opt.at("half_height"),opt.at("body")};
+        w.risk_index=int(risk_options.size());
+        risk_options.push_back({i,mid,second,gate,frame,opt.at("key").get<std::string>(),{},0});
+        if (risk_batches.empty() ||
+            w.release-55*ms-risk_batches.back().freeze>=24*ms)
+            risk_batches.push_back({w.release-55*ms,false,{}});
+        risk_membership.push_back(risk_batches.size()-1);
+        risk_batches.back().indices.push_back(w.risk_index);
+    }
+    const auto resolve_risk=[&](RiskBatch& batch) {
+        batch.decided=true;
+        const auto started=now();
+        struct Candidate {unsigned index; gate_risk::Forecast estimate;};
+        std::vector<Candidate> targets;
+        for (const auto i:batch.indices) {
+            auto& r=risk_options[i];
+            auto& first=jobs[r.first];
+            auto& audit=first.log["risk_decision"];
+            audit["decision_ns"]=relative(started);
+            audit["freeze_ns"]=relative(batch.freeze);
+            audit["status"]="missing_or_stale";
+            const auto& s=r.sample;
+            const auto valid=[&] {
+                return !aborted && r.visible && r.visible<=batch.freeze &&
+                    clock.latest(s.stamp)<=batch.freeze && started-clock.earliest(s.stamp)<=freshness &&
+                    s.id==matched_versions[first.owner] && first.release+55*ms<=clock.earliest(s.adopted)+250*ms;
+            };
+            if (!valid()) continue;
+            const auto t=(s.position[0]-start_x[first.owner])/forward[first.owner];
+            const auto ref=guides[first.owner].evaluate(t);
+            const std::array<double,3> direct{{1.,0.,0.}};
+            const std::array<double,3> coast{{1.,1.,0.}};
+            auto cy=risk_method=="coast" ? coast : direct;
+            auto cz=cy;
+            auto z=gate_risk::predict(r.frame,s.position,s.velocity,ref.position,ref.velocity,forward[first.owner],cy,cz,risk_pad);
+            if (risk_method=="fit" && z.tau>0. && z.tau<=1.8) {
+                const auto& coeff=risk_coeff.at(z.tau<=.36 ? "0" : z.tau<=.72 ? "1" : "2");
+                cy=triple(coeff.at("y")); cz=triple(coeff.at("z"));
+                z=gate_risk::predict(r.frame,s.position,s.velocity,ref.position,ref.velocity,forward[first.owner],cy,cz,risk_pad);
+            }
+            const double lead=z.tau-double(started-clock.earliest(s.stamp))/1e9;
+            audit=Json{{"decision_ns",relative(started)},{"freeze_ns",relative(batch.freeze)},
+                {"state_tag",s.id},{"sample_ns",relative(clock.earliest(s.stamp))},
+                {"sample_latest_ns",relative(clock.latest(s.stamp))},{"visible_ns",relative(r.visible)},
+                {"adopted_ns",relative(clock.earliest(s.adopted))},{"position",s.position},{"velocity",s.velocity},
+                {"quaternion",s.quaternion},{"gate",r.gate},{"tau_s",z.tau},{"lead_s",lead},
+                {"y_m",z.y},{"z_m",z.z},{"ey_m",z.ey},{"vy_mps",z.vy},{"margin_m",z.margin},
+                {"threshold_m",risk_threshold},{"cost_before_us",required},{"mid_tag",jobs[r.mid].tag},
+                {"second_tag",jobs[r.second].tag}};
+            audit["status"]="outside_prediction_range";
+            if (z.tau>1.8 || lead<.20) continue;
+            current_risk[first.owner]=z.margin;
+            current_risk_until[first.owner]=started+Ns(lead*1e9);
+            audit["status"]="above_risk_threshold";
+            if (z.margin>risk_threshold) continue;
+            audit["status"]="candidate_cap";
+            targets.push_back({i,z});
+        }
+        std::sort(targets.begin(),targets.end(),[&](const Candidate& a,const Candidate& b){
+            const auto& x=jobs[risk_options[a.index].first]; const auto& y=jobs[risk_options[b.index].first];
+            return std::tie(a.estimate.margin,x.release,x.owner)<std::tie(b.estimate.margin,y.release,y.owner);
+        });
+        if (targets.size()>2) targets.resize(2);
+        bool installed=false;
+        for (const auto& target:targets) {
+            auto& r=risk_options[target.index];
+            auto& first=jobs[r.first]; auto& mid=jobs[r.mid]; auto& second=jobs[r.second];
+            auto& audit=first.log["risk_decision"];
+            audit["status"]="no_applicable_effect";
+            auto candidates=Json::array();
+            std::vector<gate_risk::Benefit> moves;
+            const auto& z=target.estimate;
+            const auto effects=risk_effects.value(r.key,Json::array());
+            for (const auto& e:effects) {
+                const int action=e.at("action");
+                const bool insert=action==1 || action==4 || action==5;
+                const int model=action==2 || action==4 ? 3 : action==3 || action==5 ? 7 : 16;
+                const auto& cost=costs.at(std::to_string(model));
+                const int api=cost.at("api_us");
+                const int delta=2*api-first.cost-second.cost+(insert?api:0);
+                const double gain=e.at("gain_cm"), tracking=e.at("bend_gain_cm");
+                const bool supported=z.tau>=e.at("tau_min").get<double>() && z.tau<=e.at("tau_max").get<double>() &&
+                    std::abs(z.ey)<=e.at("max_abs_ey").get<double>() &&
+                    std::abs(z.vy)<=e.at("max_abs_vy").get<double>();
+                candidates.push_back({{"action",action},{"model",model},{"delta_us",delta},{"gain_cm",gain},
+                                      {"bend_gain_cm",tracking},{"supported",supported}});
+                if (supported && gain>0. && model<=18 && trial_models[model])
+                    moves.push_back({action,gain,tracking,delta,true});
+            }
+            std::sort(moves.begin(),moves.end(),gate_risk::better);
+            audit["alternatives"]=std::move(candidates);
+            auto attempts=Json::array();
+            for (const auto& m:moves) {
+                const auto at=now();
+                const auto from=cursor;
+                const bool insert=m.action==1 || m.action==4 || m.action==5;
+                const int model=m.action==2 || m.action==4 ? 3 : m.action==3 || m.action==5 ? 7 : 16;
+                const auto& cost=costs.at(std::to_string(model));
+                const int api=cost.at("api_us"), service=cost.at("service_us").get<int>()+80;
+                const auto last=model==16 ? r.mid : r.second;
+                const auto begin=std::max(busy_until,relative(at)/1000);
+                const auto alive=[&](Ns t){
+                    return !aborted && r.sample.id==matched_versions[first.owner] &&
+                        t-clock.earliest(r.sample.stamp)<=freshness && t+ms<first.release && t-started<ms;
+                };
+                const char* status="pending";
+                if (installed) status="one_per_batch";
+                else if (gate_used[first.owner][r.gate] || first.model!=16 || second.model!=16 || mid.active)
+                    status="already_edited";
+                else if (!alive(at) || r.first<from) status="expired_before_install";
+                else if (required+m.cost>budget) status="budget";
+                else if (last-from>=128) status="scan_limit";
+                else {
+                    const auto result=fleet24::check(ends,from,last,begin,[&](std::size_t k){
+                        if (k-from==128) return fleet24::Slot{0,0,1};
+                        if ((k==r.mid && insert) || (model!=16 && (k==r.first || k==r.second)))
+                            return slot(k,service);
+                        return slot(k,jobs[k].active && !jobs[k].dispatched ? jobs[k].service : 0);
+                    },rebuild);
+                    const auto commit=now();
+                    status=!result.fits ? (result.end-from==128 ? "scan_limit" : "calendar_rejected") : "late_recheck";
+                    if (result.fits && alive(commit)) {
+                        std::copy(rebuild.begin(),rebuild.end(),ends.begin()+from);
+                        const auto change=[&](Work& w){
+                            w.model=model; w.cost=api; w.service=service; w.active=true;
+                            w.log["model"]=model; w.log["risk_application"]=first.tag;
+                        };
+                        if (model!=16) { change(first); change(second); }
+                        if (insert) { change(mid); mid.log["period_ms"]=90; }
+                        required+=m.cost;
+                        gate_used[first.owner][r.gate]=true;
+                        installed=true;
+                        audit["selected_action"]=m.action;
+                        audit["selected_model"]=model;
+                        audit["commit_ns"]=relative(commit);
+                        audit["cost_after_us"]=required;
+                        status="installed";
+                    }
+                    audit["local_check"]={{"cursor",from+1},{"last_edit",last+1},{"begin_us",begin},
+                        {"scan",rebuild.size()},{"end",result.end+1},{"fits",result.fits},{"at_ns",relative(at)}};
+                }
+                attempts.push_back({{"action",m.action},{"status",status}});
+                audit["status"]=status;
+                if (installed) break;
+            }
+            audit["attempts"]=std::move(attempts);
+        }
+        jobs[risk_options[batch.indices.front()].first].log["risk_batch_us"]=(now()-started)/1000;
+    };
     std::vector<std::thread> workers;
     for (std::size_t plane=0;plane<layouts.size();++plane) workers.emplace_back([&,plane]{
         auto& link=*links[plane];
@@ -282,7 +485,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             job.log["receipt_ns"]=relative(now());
             job.log["status"]=clock.latest(s.adopted)<=job.cutoff ? "adopted" : "adopted_late";
             version=s.id; held=s.adopted; unconfirmed=0;
-            if (elastic) {
+            if (elastic || risk) {
                 std::lock_guard<std::mutex> lock(mutex);
                 matched_versions[plane]=s.id;
             }
@@ -307,6 +510,23 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             const bool probe=patch && names[plane]==gate_patch.at("vehicle").get<std::string>() &&
                              relative(w.release)/ms==gate_patch.at("probe_ms").get<Ns>();
             if (probe) w.log["gate_decision"]={{"status","missing_matched_receipt"}};
+            if (w.risk_index>=0) {
+                auto& option=risk_options[w.risk_index];
+                auto& batch=risk_batches[risk_membership[w.risk_index]];
+                until(batch.freeze-8*ms);
+                Sample observation{};
+                bool observed=false;
+                if (version && !unconfirmed && now()<batch.freeze) try {
+                    observed=read_sample(link,names[plane],version,observation);
+                } catch (const std::exception&) {}
+                if (observed) {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    if (!batch.decided) {option.sample=observation; option.visible=now();}
+                }
+                until(batch.freeze);
+                std::lock_guard<std::mutex> lock(mutex);
+                if (!batch.decided) resolve_risk(batch);
+            }
             if (elastic && w.rate_core) w.log["rate_selection"]="protected";
             if (elastic && w.optional && !w.rate_candidate) w.log["rate_selection"]="outside_window";
             if ((rotate && w.optional) || (elastic && w.rate_candidate)) {
@@ -703,7 +923,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                                            : std::tie(w->ready,w->tag)<std::tie((*next)->ready,(*next)->tag))) next=&w;
             }
             if (calendar) {
-                while (cursor<jobs.size() && jobs[cursor].retired) ++cursor;
+                while (cursor<jobs.size() && (jobs[cursor].retired || (risk && jobs[cursor].dispatched))) ++cursor;
                 next=nullptr;
                 if (cursor<jobs.size()) for (auto& w:ready) if (w==&jobs[cursor]) next=&w;
             }
@@ -726,6 +946,37 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                 decision_start=now();
                 if (joint && !calendar && dispatch_mode=="sigma" && count>1)
                     next=&ready[joint_policy::dispatch_bounded(full,decision_start/1000)];
+                if (risk_order && count>1) {
+                    auto& original=**next;
+                    auto other=cursor+1;
+                    while (other<jobs.size() && !jobs[other].active) ++other;
+                    if (other<jobs.size()) {
+                        auto& alternate=jobs[other];
+                        const auto checked=now();
+                        const auto at=relative(checked)/1000;
+                        const int delivery=6000;
+                        const int resolution=risk_spec.value("dispatch_resolution_us",3000);
+                        bool fits=false;
+                        const char* reason="adjacent_not_ready";
+                        if (ready[alternate.owner]==&alternate && !alternate.dispatched) {
+                            reason="no_resolvable_adoption_crossing";
+                            if (current_risk_until[alternate.owner]>=checked &&
+                                current_risk[alternate.owner]<=risk_threshold &&
+                                gate_risk::useful_swap(checked/1000,original.service,alternate.service,
+                                                       original.cutoff/1000,alternate.cutoff/1000,delivery,resolution)) {
+                                // The swapped pair must rejoin the admitted suffix at its previous end.
+                                const auto finish=at+original.service+alternate.service;
+                                fits=finish<=ends[other];
+                                reason=fits ? "swap" : "suffix";
+                            }
+                        }
+                        original.log["risk_dispatch"]={{"status",reason},{"at_ns",relative(checked)},
+                            {"alternative",alternate.tag},{"default",original.tag},
+                            {"finish_us",at+original.service+alternate.service},{"suffix_us",ends[other]},
+                            {"delivery_us",delivery},{"resolution_us",resolution}};
+                        if (fits) next=&ready[alternate.owner];
+                    }
+                }
                 if (count>1) for (const auto& r:full) {
                     const auto& job=*ready[r.owner];
                     (*next)->dispatch_jobs.push_back({job.tag,job.cutoff,job.ready,r});
@@ -748,7 +999,8 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             auto& w=**next;
             *next=nullptr;
             if (calendar) {
-                ++cursor;
+                if (&w==&jobs[cursor]) ++cursor;
+                if (risk) w.dispatched=true;
                 busy_until=relative(now())/1000+w.service;
             }
             lock.unlock();

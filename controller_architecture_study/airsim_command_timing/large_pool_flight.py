@@ -53,7 +53,7 @@ def settings(c,profile,adaptive,dispatch='sigma'):
 
 def safe_budget(c,rows,p):
     # A common explicit 70% time envelope. Instantaneous service and command deadlines still govern admission.
-    us=700*c['route_finish_ms']
+    us=min(700*c['route_finish_ms'],c.get('api_budget_us',float('inf')))
     active=[r for r in rows if not r.get('optional')]
     t=np.array([r['release_ms'] for r in active]); rsv=[p['costs'][str(r['model'])] for r in active]
     total=sum(r['api_us'] for r in rsv)
@@ -83,6 +83,7 @@ def run_case(out,args,client,name,c,config,profile,adaptive=False,dispatch='sigm
         limits=check_calendar(jobs,profile,budget)
     if 'rate_quota' in c:policy['rate_quota']=c['rate_quota']
     if 'rate_elastic' in c:policy['rate_elastic']=c['rate_elastic']
+    if 'gate_risk' in c:policy['gate_risk']=c['gate_risk']
     if not limits['feasible']:
         if not folder.exists():
             folder.mkdir();write_json(folder/'not_admitted.json',dict(limits,case=c,jobs=jobs))
@@ -101,7 +102,7 @@ def run_case(out,args,client,name,c,config,profile,adaptive=False,dispatch='sigm
                 joint18=policy,mode='PIPE',wind=wind)
         except Exception as exc:
             folder.mkdir(exist_ok=True);write_json(folder/'failure.json',dict(error=repr(exc),traceback=format_exc()))
-            if getattr(args,'stage',None) in ('six-elastic','six-gust45') and (folder/'board.log').exists():
+            if getattr(args,'stage',None) in ('six-elastic','six-gust45','six-gate-risk') and (folder/'board.log').exists():
                 log=(folder/'board.log').read_text(encoding='utf-8',errors='replace')
                 pid=next((line.split('=',1)[1] for line in log.splitlines() if line.startswith('FALCON_BOARD_PID=')),'')
                 if pid.isascii() and pid.isdigit():
@@ -259,7 +260,7 @@ def qualify_and_formal(out,args,client,profile):
 if __name__=='__main__':
     import airsim
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('stage',choices=('develop','formal','equal-cost','six-develop','six-technical','six-closed','six-mirror','six-link','six-rate16','six-elastic','six-gust45'));parser.add_argument('out',type=Path)
+    parser.add_argument('stage',choices=('develop','formal','equal-cost','six-develop','six-technical','six-closed','six-mirror','six-link','six-rate16','six-elastic','six-gust45','six-gate-risk'));parser.add_argument('out',type=Path)
     parser.add_argument('--binary',required=True);parser.add_argument('--log',type=Path,required=True)
     parser.add_argument('--port',type=int,default=41593);parser.add_argument('--vitis-bridge',action='store_true')
     parser.add_argument('--retry-equal-cost-12',action='store_true')
@@ -297,6 +298,9 @@ if __name__=='__main__':
             from .gust45_continue import campaign
         else:
             from .gust45 import campaign
+        campaign(a.out,a,client,profile)
+    elif a.stage=='six-gate-risk':
+        from .gate_risk_trials import campaign
         campaign(a.out,a,client,profile)
     else:
         (develop if a.stage=='develop' else qualify_and_formal)(a.out,a,client,profile)

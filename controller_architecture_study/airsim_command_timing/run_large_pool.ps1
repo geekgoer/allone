@@ -1,5 +1,5 @@
 param([Parameter(Mandatory=$true)][string]$Output,
-      [Parameter(Mandatory=$true)][ValidateSet('develop','device','formal','equal-cost','six-develop','six-technical','six-closed','six-mirror','six-link','six-rate16','six-elastic','six-gust45')][string]$Stage,
+      [Parameter(Mandatory=$true)][ValidateSet('develop','device','formal','equal-cost','six-develop','six-technical','six-closed','six-mirror','six-link','six-rate16','six-elastic','six-gust45','six-gate-risk')][string]$Stage,
       [switch]$VitisBridge,
       [switch]$RetryEqualCost12,
       [switch]$Gust45Continue)
@@ -73,7 +73,8 @@ if(-not (Test-Path -LiteralPath $record)) {
     "$install/ps_central_admission" | Set-Content -Encoding ascii -LiteralPath $record
 }
 $binary=(Get-Content -Raw -LiteralPath $record).Trim()
-if($binary -notmatch '^/home/root/tcs_large_pool_[A-Za-z0-9]+/ps_central_admission$') {throw 'Unexpected board executable'}
+$requiredBinary=if($Stage -eq 'six-gate-risk'){'^/home/root/route_b_sched_[A-Za-z0-9_]+/ps_central_admission$'}else{'^/home/root/tcs_large_pool_[A-Za-z0-9]+/ps_central_admission$'}
+if($binary -notmatch $requiredBinary) {throw 'Unexpected board executable'}
 $expected=(Get-FileHash -LiteralPath "$runtime/arm_resources/ps_central_admission").Hash.ToLowerInvariant()
 $seen=ssh @board "ssh -o BatchMode=yes axu3egb 'sha256sum $binary'"
 if($LASTEXITCODE -or $seen -notlike "$expected *") {throw 'Board executable hash mismatch'}
@@ -90,8 +91,8 @@ if($plugin -ne $old){throw 'Different contact plugin'}
 $plugin | Set-Content -LiteralPath "$out/runtime/plugin_hash.txt"
 $key=(Get-Date -Format 'yyyyMMdd_HHmmss')
 $log="$out/engine_${Stage}_${key}.log"
-$simSettings=if($Stage -eq 'six-closed'){"$out/sim_six_closed.json"}elseif($Stage -eq 'six-link'){"$out/sim_fleet24.json"}elseif($Stage -in 'six-rate16','six-elastic','six-gust45'){"$out/sim_model16.json"}else{"$project/diagnostic_settings.json"}
-if($Stage -eq 'six-gust45' -and (netstat -ano -p tcp | Select-String ':41451\s+.*LISTENING')) { throw 'Shared AirSim port busy' }
+$simSettings=if($Stage -eq 'six-closed'){"$out/sim_six_closed.json"}elseif($Stage -eq 'six-link'){"$out/sim_fleet24.json"}elseif($Stage -in 'six-rate16','six-elastic','six-gust45','six-gate-risk'){"$out/sim_model16.json"}else{"$project/diagnostic_settings.json"}
+if($Stage -in 'six-gust45','six-gate-risk' -and (netstat -ano -p tcp | Select-String ':41451\s+.*LISTENING')) { throw 'Shared AirSim port busy' }
 $flag=('"{0}/Blocks.uproject" /Game/FalconEmpty -game -unattended -RenderOffscreen -nosound -ForceLogFlush -ResX=640 -ResY=400 -settings="{2}" -abslog="{1}"' -f $project,$log,$simSettings)
 $sim=Start-Process -PassThru -WindowStyle Hidden -FilePath 'E:/epicGamesStrg/UE_4.27/Engine/Binaries/Win64/UE4Editor.exe' -ArgumentList $flag
 "$Stage $($sim.Id)" | Add-Content -LiteralPath "$out/runtime/blocks.log"
