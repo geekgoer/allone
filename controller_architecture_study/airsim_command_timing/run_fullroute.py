@@ -184,6 +184,8 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
     if joint18 is not None:
         cfg['joint18']=joint18
     synchronized='route_finish_ms' in case
+    trial_id=folder.name if getattr(args,'stage',None)=='six-gust45' else None
+    if trial_id:cfg['trial_id']=trial_id
     if synchronized:
         cfg.update(speed_study=True,route_finish_ms=case['route_finish_ms'])
     if wind is not None or synchronized:
@@ -264,13 +266,18 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
                                 first=pool.submit(board.stdout.readline).result(timeout=12 if compact else 6)
                             except TimeoutError as exc:
                                 raise TimeoutError('board did not report the synchronized start') from exc
-                            origin=json.loads(first)['route_origin_ns']
+                            handshake=json.loads(first)
+                            if trial_id and handshake.get('trial_id')!=trial_id:
+                                raise RuntimeError('wrong trial in board start handshake')
+                            origin=handshake['route_origin_ns']
                             announced=perf_counter_ns()
                             if synchronized:
-                                resume=origin-5_000_000
+                                resume=origin-int(case.get('resume_lead_ms',5)*1e6)
                                 stop.wait(max(0.,(resume-perf_counter_ns())/1e9))
+                                call_ns=perf_counter_ns()
                                 client.simPause(False)
-                                write_json(folder/'start_clock.json',dict(release_origin_ns=origin,resumed_ns=perf_counter_ns(),
+                                write_json(folder/'start_clock.json',dict(trial_id=trial_id,release_origin_ns=origin,
+                                           requested_resume_ns=resume,resume_call_ns=call_ns,resumed_ns=perf_counter_ns(),
                                            configure_begin_ns=sent,origin_received_ns=announced,config_bytes=len(start.encode())))
                             if wind is not None:
                                 worker=drive_spatial_wind if isinstance(wind,dict) else drive_wind
@@ -314,7 +321,10 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
                     write_json(folder/'adoption_audit.json',audits)
                 if board.returncode or not stdout.strip():
                     raise RuntimeError(f'board command exited {board.returncode}')
-                write_json(folder/'result.json',json.loads(stdout.splitlines()[-1]))
+                results=json.loads(stdout.splitlines()[-1])
+                write_json(folder/'result.json',results)
+                if trial_id and (results.get('trial_id')!=trial_id or results.get('server_origin_ns')!=origin):
+                    raise RuntimeError('wrong trial in board result')
         finally:
             if board.poll() is None:
                 board.kill()

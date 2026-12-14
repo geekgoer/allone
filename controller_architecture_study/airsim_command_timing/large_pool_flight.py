@@ -72,7 +72,7 @@ def job_grid(c,config,adaptive):
     return table(c,config,adaptive)
 
 
-def run_case(out,args,client,name,c,config,profile,adaptive=False,dispatch='sigma',jobs=None):
+def run_case(out,args,client,name,c,config,profile,adaptive=False,dispatch='sigma',jobs=None,wind=None):
     folder=out/name
     if jobs is None:jobs=job_grid(c,config,adaptive)
     budget,limits=safe_budget(c,jobs,profile)
@@ -98,10 +98,10 @@ def run_case(out,args,client,name,c,config,profile,adaptive=False,dispatch='sigm
         offset=args.log.stat().st_size
         try:
             fly(args,client,folder,c,jobs,budget,vehicles=tuple(c['vehicles']),
-                joint18=policy,mode='PIPE')
+                joint18=policy,mode='PIPE',wind=wind)
         except Exception as exc:
             folder.mkdir(exist_ok=True);write_json(folder/'failure.json',dict(error=repr(exc),traceback=format_exc()))
-            if getattr(args,'stage',None)=='six-elastic' and (folder/'board.log').exists():
+            if getattr(args,'stage',None) in ('six-elastic','six-gust45') and (folder/'board.log').exists():
                 log=(folder/'board.log').read_text(encoding='utf-8',errors='replace')
                 pid=next((line.split('=',1)[1] for line in log.splitlines() if line.startswith('FALCON_BOARD_PID=')),'')
                 if pid.isascii() and pid.isdigit():
@@ -259,7 +259,7 @@ def qualify_and_formal(out,args,client,profile):
 if __name__=='__main__':
     import airsim
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('stage',choices=('develop','formal','equal-cost','six-develop','six-technical','six-closed','six-mirror','six-link','six-rate16','six-elastic'));parser.add_argument('out',type=Path)
+    parser.add_argument('stage',choices=('develop','formal','equal-cost','six-develop','six-technical','six-closed','six-mirror','six-link','six-rate16','six-elastic','six-gust45'));parser.add_argument('out',type=Path)
     parser.add_argument('--binary',required=True);parser.add_argument('--log',type=Path,required=True)
     parser.add_argument('--port',type=int,default=41593);parser.add_argument('--vitis-bridge',action='store_true')
     parser.add_argument('--retry-equal-cost-12',action='store_true');a=parser.parse_args()
@@ -291,5 +291,8 @@ if __name__=='__main__':
     elif a.stage=='six-elastic':
         from .elastic45 import fly_elastic
         fly_elastic(a.out,a,client,profile)
+    elif a.stage=='six-gust45':
+        from .gust45 import campaign
+        campaign(a.out,a,client,profile)
     else:
         (develop if a.stage=='develop' else qualify_and_formal)(a.out,a,client,profile)

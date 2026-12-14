@@ -40,7 +40,7 @@ def remote(args, spec):
     if getattr(args,'joint18',False):
         extra = ['--joint18']
     command=shlex.join(['exec', args.binary, args.sim_host, str(args.port), spec,*extra])
-    if getattr(args,'stage',None)=='six-elastic':
+    if getattr(args,'stage',None) in ('six-elastic','six-gust45'):
         command='printf "FALCON_BOARD_PID=%s\\n" "$$" >&2; '+command
     return remote_shell(args,command)
 

@@ -27,12 +27,12 @@ def ordered_check(active,releases,i,cursor,busy,service):
     return None
 
 
-def device_pressure(out):
+def device_pressure(out,prefixes=('dev_','formal_','retry_')):
     width=180_000_000
     fixed_start=np.arange(123,dtype=np.int64)*width
     answer={}
     for p in sorted(out.glob('*_*/result.json')):
-        if not p.parent.name.startswith(('dev_','formal_','retry_')):continue
+        if not p.parent.name.startswith(prefixes):continue
         jobs=read(p)['requests']
         intervals=sorted((j['dpu_api_start_ns'],j['dpu_api_end_ns']) for j in jobs if 'dpu_api_start_ns' in j)
         if not intervals:continue

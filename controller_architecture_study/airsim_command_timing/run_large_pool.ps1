@@ -1,5 +1,5 @@
 param([Parameter(Mandatory=$true)][string]$Output,
-      [Parameter(Mandatory=$true)][ValidateSet('develop','device','formal','equal-cost','six-develop','six-technical','six-closed','six-mirror','six-link','six-rate16','six-elastic')][string]$Stage,
+      [Parameter(Mandatory=$true)][ValidateSet('develop','device','formal','equal-cost','six-develop','six-technical','six-closed','six-mirror','six-link','six-rate16','six-elastic','six-gust45')][string]$Stage,
       [switch]$VitisBridge,
       [switch]$RetryEqualCost12)
 $ErrorActionPreference='Stop'
@@ -85,7 +85,8 @@ if($plugin -ne $old){throw 'Different contact plugin'}
 $plugin | Set-Content -LiteralPath "$out/runtime/plugin_hash.txt"
 $key=(Get-Date -Format 'yyyyMMdd_HHmmss')
 $log="$out/engine_${Stage}_${key}.log"
-$simSettings=if($Stage -eq 'six-closed'){"$out/sim_six_closed.json"}elseif($Stage -eq 'six-link'){"$out/sim_fleet24.json"}elseif($Stage -in 'six-rate16','six-elastic'){"$out/sim_model16.json"}else{"$project/diagnostic_settings.json"}
+$simSettings=if($Stage -eq 'six-closed'){"$out/sim_six_closed.json"}elseif($Stage -eq 'six-link'){"$out/sim_fleet24.json"}elseif($Stage -in 'six-rate16','six-elastic','six-gust45'){"$out/sim_model16.json"}else{"$project/diagnostic_settings.json"}
+if($Stage -eq 'six-gust45' -and (netstat -ano -p tcp | Select-String ':41451\s+.*LISTENING')) { throw 'Shared AirSim port busy' }
 $flag=('"{0}/Blocks.uproject" /Game/FalconEmpty -game -unattended -RenderOffscreen -nosound -ForceLogFlush -ResX=640 -ResY=400 -settings="{2}" -abslog="{1}"' -f $project,$log,$simSettings)
 $sim=Start-Process -PassThru -WindowStyle Hidden -FilePath 'E:/epicGamesStrg/UE_4.27/Engine/Binaries/Win64/UE4Editor.exe' -ArgumentList $flag
 "$Stage $($sim.Id)" | Add-Content -LiteralPath "$out/runtime/blocks.log"

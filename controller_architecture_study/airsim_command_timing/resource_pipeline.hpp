@@ -23,7 +23,8 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         std::uint64_t proposal_version=0;
         std::size_t owner=0;
         bool rate_core=false, rate_candidate=false;
-        double rate_score=0.;
+        int rate_gate=0;
+        double rate_score=0., rate_bound=-1.;
     };
     const auto& settings=cfg.at("joint18");
     const auto& costs=settings.at("costs");
@@ -33,6 +34,10 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     require(!calendar || six_models,"fixed-order calendar requires the six-model configuration");
     const bool rotate=settings.count("rate_quota")!=0;
     const bool elastic=settings.count("rate_elastic")!=0;
+    const auto elastic_spec=settings.value("rate_elastic",Json::object());
+    const bool gust=elastic_spec.count("gust_enable")!=0;
+    const bool gust_enable=elastic_spec.value("gust_enable",false);
+    const bool require_growth=elastic_spec.value("require_growth",true);
     const int rate_limit=elastic ? settings.at("rate_elastic").at("extras").get<int>() : 0;
     require((!rotate && !elastic) || (calendar && !(rotate && elastic)),"invalid rate admission policy");
     require(!elastic || (rate_limit>0 && rate_limit<=854),"invalid whole-flight rate budget");
@@ -114,8 +119,9 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     for (std::size_t i=0;i<layouts.size();++i)
         require(main_rpc.call("falconFeatureInitialize",names[i],layouts[i].dump(),
             std::uint64_t(clock.server_cutoff(origin)),0.).as<bool>(),"pipeline initialization failed");
+    const auto trial_id=cfg.value("trial_id",std::string());
     if (cfg.value("report_origin",false))
-        std::cout<<Json{{"route_origin_ns",clock.server_cutoff(origin)}}.dump()<<std::endl;
+        std::cout<<Json{{"route_origin_ns",clock.server_cutoff(origin)},{"trial_id",trial_id}}.dump()<<std::endl;
     const auto relative=[&](Ns t){return t-origin;};
     std::vector<Work> jobs(table.size());
     std::vector<std::vector<unsigned>> per_plane(names.size());
@@ -140,6 +146,11 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             const auto role=row.value("rate_role",std::string());
             w.rate_core=role=="protected";
             w.rate_candidate=role=="candidate";
+            if (gust && w.rate_candidate) {
+                w.rate_gate=row.at("rate_gate");
+                w.rate_bound=row.value("rate_bound_m",-1.);
+                require((w.rate_gate==2 || w.rate_gate==3) && std::isfinite(w.rate_bound),"invalid route update candidate");
+            }
             require((role.empty() || w.rate_core || w.rate_candidate || role=="outside") &&
                     w.optional==(w.rate_candidate || role=="outside"),"invalid elastic slot role");
             rate_used+=w.rate_core;
@@ -210,6 +221,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     }
     require(required<=budget,"pipeline table exceeds device reservation");
     require(!elastic || rate_used<=rate_limit,"protected midpoints exceed whole-flight rate budget");
+    if (!trial_id.empty()) require(required/costs.at("16").at("api_us").get<int>()<=6389,"flight count budget exceeded");
     typedef fleet24::Time CalendarTime;
     std::vector<CalendarTime> ends(jobs.size()), rebuild;
     rebuild.reserve(jobs.size());
@@ -233,6 +245,8 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     std::size_t cursor=0;
     CalendarTime busy_until=0;
     std::vector<std::uint64_t> matched_versions(names.size());
+    std::vector<std::array<bool,4>> gate_used(names.size());
+    unsigned gust_used=0;
     struct RateGroup {
         std::vector<unsigned> slots;
         Ns freeze=0;
@@ -246,7 +260,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         return std::size_t(t/180)*groups_per_epoch+(t%180)/group_ms;
     };
     std::vector<RateGroup> group_at((std::size_t(horizon/(180*ms))+1)*groups_per_epoch);
-    if (rotate || elastic) for (unsigned i=0;i<jobs.size();++i) if (jobs[i].optional || jobs[i].rate_core) {
+    if (rotate || elastic) for (unsigned i=0;i<jobs.size();++i) if (gust ? jobs[i].rate_candidate : jobs[i].optional || jobs[i].rate_core) {
         const auto bucket=rate_group_index(jobs[i].release);
         auto& group=group_at[bucket];
         if (!group.freeze) {
@@ -311,7 +325,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                             (!elastic || (job.proposal_latest<=group.freeze &&
                                          job.proposal_version==matched_versions[job.owner]))) {
                             if (!elastic || job.rate_score>0.) ranked.push_back(i);
-                            else jobs[i].log["rate_selection"]="no_request";
+                            else jobs[i].log["rate_selection"]=gust && job.rate_bound<0. ? "no_threshold" : "no_request";
                         }
                     }
                     std::sort(ranked.begin(),ranked.end(),[&](unsigned a,unsigned b){
@@ -330,7 +344,9 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                                 return !aborted && job.proposal_version==matched_versions[job.owner] &&
                                     t-job.proposal_sample<=freshness && t+ms<job.release && t-started<ms;
                             };
-                            if (rate_used>=rate_limit || required+job.cost>budget) outcome="whole_budget";
+                            if (gust && !gust_enable) outcome="shadow_request";
+                            else if (gust && gate_used[job.owner][job.rate_gate]) outcome="gate_limit";
+                            else if (rate_used>=rate_limit || required+job.cost>budget || (gust && gust_used>=90)) outcome="whole_budget";
                             else if (!current(check_at) || i<first) outcome="decision_expired";
                             else if (i-first>=128) outcome="scan_limit";
                             else {
@@ -344,6 +360,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                                 if (result.fits && current(commit)) {
                                     std::copy(rebuild.begin(),rebuild.end(),ends.begin()+first);
                                     job.active=true; ++filled; ++rate_used; required+=job.cost;
+                                    if (gust) { gate_used[job.owner][job.rate_gate]=true; ++gust_used; }
                                     job.log["period_ms"]=90;
                                     outcome="installed";
                                 }
@@ -540,7 +557,8 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                                         clock.latest(s.adopted)<=w.cutoff) {
                                         const auto state=describe(s);
                                         const auto t_sample=clock.earliest(s.stamp);
-                                        const double h=elastic ? double(w.release+180*ms-t_sample)/1.e9 : .180;
+                                        const auto next_release=gust ? jobs[lane.at(k+2)].release : w.release+180*ms;
+                                        const double h=elastic ? double(next_release-t_sample)/1.e9 : .180;
                                         double ey=0., future=0., growth=state.second*.180;
                                         if (elastic) {
                                             const auto ref=guides[plane].evaluate((s.position[0]-start_x[plane])/5.);
@@ -558,6 +576,9 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                                         mid.proposal_version=s.id;
                                         const double drift=growth/.08;
                                         mid.rate_score=.75*drift*drift-price*mid.cost/100.;
+                                        if (gust) mid.rate_score=mid.rate_bound>=0. && h>0. &&
+                                            (!require_growth || growth>0.) ?
+                                            std::max(0.,std::abs(future)-mid.rate_bound)/(mid.cost/1000.) : 0.;
                                         mid.log["rate_proposal"]={{"anchor",w.tag},{"gain",mid.rate_score},
                                             {"growth_mps",state.second},{"group",state.first},
                                             {"visible_ns",relative(mid.proposed_at)},{"sample_ns",relative(mid.proposal_sample)}};
@@ -567,6 +588,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                                             p["adopted_ns"]=relative(mid.proposal_adopted);
                                             p["position"]=s.position; p["velocity"]=s.velocity;
                                             p["h_s"]=h; p["ey_m"]=ey; p["predicted_ey_m"]=future; p["growth_m"]=growth;
+                                            if (gust) p["forecast_release_ns"]=relative(next_release);
                                         }
                                     }
                                     if (joint && !rotate && !elastic && !w.optional && k+2<lane.size() && clock.latest(s.adopted)<=w.cutoff) {
@@ -799,7 +821,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         }
         rows.push_back(std::move(job.log));
     }
-    return {{"clock_consistent",consistent},{"clock_offset_ns",{clock.low,clock.high}},
+    return {{"clock_consistent",consistent},{"clock_offset_ns",{clock.low,clock.high}},{"trial_id",trial_id},
         {"server_origin_ns",clock.server_cutoff(origin)},{"dpu_us",spent},{"requests",rows},
         {"dpu",dpu.identity()},{"pipeline",true},{"ready_policy",policy},{"joint_dispatch",dispatch_mode}};
 }
