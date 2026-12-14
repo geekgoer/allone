@@ -33,14 +33,16 @@ def window_at_gate(gate,lane,commands,origin,window_ms):
                 last_age_ms=t-used[-1]['adopt_ms'] if used else None)
 
 
-def observed(folder,case,outcome,window_ms):
-    raw=read(folder/'result.json'); tracks=read(folder/'tracks.json'); audit=read(folder/'adoption_audit.json')
+def observed(folder,case,outcome,window_ms,matched=None):
+    raw=read(folder/'result.json'); tracks=read(folder/'tracks.json')
+    audit=read(folder/'adoption_audit.json') if matched is None else None
     start=raw['server_origin_ns']; requests=raw['requests']; by_tag={r['tag']:r for r in requests}
     hit=outcome.get('first'); stop=hit['sim_ns'] if hit else float('inf')
     by_vehicle={}; stages={k:dict(dpu_us=0,adopted=0,nominal_aircraft_s=0.) for k in ('straight','bend','tail')}
     missing=0
     for i,v in enumerate(case['vehicles']):
-        events={r['id']:r for r in audit.get(v,{}).get('events',[]) if r.get('accepted') and r.get('adopted_ns')}
+        events=(matched.get(v,{}) if matched is not None else
+            {r['id']:r for r in audit.get(v,{}).get('events',[]) if r.get('accepted') and r.get('adopted_ns')})
         if any(by_tag[tag]['vehicle']!=v for tag in events):raise ValueError('command assigned to wrong vehicle')
         lane=[r for r in tracks.get(v,[]) if r['host_ns']>=start and r['sim_ns']<stop]
         selected=[]; spans=case['bends'][i]
@@ -59,7 +61,7 @@ def observed(folder,case,outcome,window_ms):
             if r['sample_adopted_id']!=ev['previous'] or start+r['cutoff_ns']!=ev['expires_ns']:
                 missing+=1;continue
             stages[phase]['adopted']+=1
-            selected.append(dict(id=r['tag'],model=r['inferred_model'],period_ms=r['period_ms'],
+            selected.append(dict(id=r['tag'],model=r['inferred_model'],period_ms=r['period_ms'],release_ms=r['release_ms'],
                                  adopt_ms=(ev['adopted_ns']-start)/1e6,ready_ms=r['ready_ns']/1e6,
                                  dpu_start_ms=r['dpu_start_ns']/1e6,dpu_end_ms=r['dpu_done_ns']/1e6,phase=phase,
                                  api_us=r['dpu_run_us']))

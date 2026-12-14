@@ -70,7 +70,8 @@ def score(folder):
                     raise ValueError('invalid target identity')
                 expected[tag]=d['model']
                 edits.append(tag)
-    if 'rate_quota' in cfg['joint18']:
+    if 'rate_quota' in cfg['joint18'] or 'rate_elastic' in cfg['joint18']:
+        elastic=cfg['joint18'].get('rate_elastic')
         rate_tags={j['tag'] for j in rows if j.get('rate_selection')=='installed'}
         admitted=set()
         for j in rows:
@@ -82,6 +83,11 @@ def score(folder):
             admitted.update(chosen)
         if admitted!=rate_tags or any(not planned[tag-1].get('optional') for tag in admitted):
             raise ValueError('rate allocation was not reserved')
+        if elastic:
+            protected={i for i,j in enumerate(planned,1) if j.get('rate_role')=='protected'}
+            if len(protected)+len(admitted)>elastic['extras'] or any(
+                    planned[t-1].get('rate_role')!='candidate' for t in admitted):
+                raise ValueError('elastic rate allocation exceeds the whole-flight policy')
         expected.update((tag,planned[tag-1]['model']) for tag in admitted)
         edits.extend(sorted(admitted))
     journals={name:{ev['id']:ev for ev in a['events']} for name,a in audit.items()
@@ -119,7 +125,8 @@ def score(folder):
     return dict(clock_consistent=raw['clock_consistent'],planned=len(expected),on_time=len(adopted),
                 edited=len(edits),edited_on_time=sum(tag in adopted for tag in edits),models=dict(used),
                 decisions=dict(Counter(d['status'] for d in decisions)),
-                added_updates=sum(planned[tag-1].get('optional',False) for tag in expected),
+                added_updates=sum(planned[tag-1].get('optional',False) or
+                                  planned[tag-1].get('rate_role')=='protected' for tag in expected),
                 contested=len(orders),different_from_edf=sum(a!=b for a,b in orders),
                 shorter_intervals=intervals,
                 dpu_us=raw['dpu_us'],budget_us=cfg['budget_us'],quality=quality)

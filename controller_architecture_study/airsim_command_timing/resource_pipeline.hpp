@@ -19,7 +19,10 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         int dispatch_count=0;
         bool computed=false, optional=false, active=true;
         bool retired=false;
-        Ns proposal_sample=0, proposal_adopted=0, proposed_at=0;
+        Ns proposal_sample=0, proposal_latest=0, proposal_adopted=0, proposed_at=0;
+        std::uint64_t proposal_version=0;
+        std::size_t owner=0;
+        bool rate_core=false, rate_candidate=false;
         double rate_score=0.;
     };
     const auto& settings=cfg.at("joint18");
@@ -29,7 +32,10 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     const bool calendar=settings.value("fixed_order_calendar",false);
     require(!calendar || six_models,"fixed-order calendar requires the six-model configuration");
     const bool rotate=settings.count("rate_quota")!=0;
-    require(!rotate || calendar,"rate rotation requires ordered admission");
+    const bool elastic=settings.count("rate_elastic")!=0;
+    const int rate_limit=elastic ? settings.at("rate_elastic").at("extras").get<int>() : 0;
+    require((!rotate && !elastic) || (calendar && !(rotate && elastic)),"invalid rate admission policy");
+    require(!elastic || (rate_limit>0 && rate_limit<=854),"invalid whole-flight rate budget");
     std::array<bool,19> allowed{};
     if (restricted) {
         for (int id:settings.at("allowed_models")) {
@@ -116,6 +122,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     std::vector<std::vector<unsigned>> neighbors(jobs.size());
     std::vector<int> reserved_service(jobs.size());
     Ns required=0;
+    int rate_used=0;
     for (std::size_t i=0;i<table.size();++i) {
         const auto& row=table[i];
         auto& w=jobs[i];
@@ -123,11 +130,20 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         require(plane<layouts.size(),"invalid pipeline owner");
         w.model=row.at("model");
         require(w.model>=1 && w.model<=18 && allowed[w.model],"unpermitted pipeline model");
-        require(!rotate || w.model==16,"rate rotation uses only model 16");
+        require((!rotate && !elastic) || w.model==16,"rate rotation uses only model 16");
         w.cost=costs.at(std::to_string(w.model)).at("api_us");
         w.service=(joint || patch) ? pools[0].at(w.model-1).service :
             restricted ? costs.at(std::to_string(w.model)).at("service_us").get<int>()+80 : w.cost;
         w.optional=row.value("optional",false);
+        w.owner=plane;
+        if (elastic) {
+            const auto role=row.value("rate_role",std::string());
+            w.rate_core=role=="protected";
+            w.rate_candidate=role=="candidate";
+            require((role.empty() || w.rate_core || w.rate_candidate || role=="outside") &&
+                    w.optional==(w.rate_candidate || role=="outside"),"invalid elastic slot role");
+            rate_used+=w.rate_core;
+        }
         require(joint || patch || !w.optional,"optional releases require adaptation");
         w.active=!w.optional;
         w.release=origin+row.at("release_ms").get<Ns>()*ms;
@@ -166,7 +182,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         }
         if (joint) for (const auto& lane:per_plane) for (unsigned k=0;k<lane.size();++k) {
             auto& w=jobs[lane[k]];
-            require(w.optional==bool(k%2) && (!k || w.release-jobs[lane[k-1]].release==90*ms)
+            require((w.optional || w.rate_core)==bool(k%2) && (!k || w.release-jobs[lane[k-1]].release==90*ms)
                     && (restricted || w.service<=w.service_cap),"invalid joint reservation grid");
         }
         if (patch) {
@@ -193,6 +209,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         }
     }
     require(required<=budget,"pipeline table exceeds device reservation");
+    require(!elastic || rate_used<=rate_limit,"protected midpoints exceed whole-flight rate budget");
     typedef fleet24::Time CalendarTime;
     std::vector<CalendarTime> ends(jobs.size()), rebuild;
     rebuild.reserve(jobs.size());
@@ -215,6 +232,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     std::size_t completed=0;
     std::size_t cursor=0;
     CalendarTime busy_until=0;
+    std::vector<std::uint64_t> matched_versions(names.size());
     struct RateGroup {
         std::vector<unsigned> slots;
         Ns freeze=0;
@@ -228,14 +246,14 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         return std::size_t(t/180)*groups_per_epoch+(t%180)/group_ms;
     };
     std::vector<RateGroup> group_at((std::size_t(horizon/(180*ms))+1)*groups_per_epoch);
-    if (rotate) for (unsigned i=0;i<jobs.size();++i) if (jobs[i].optional) {
+    if (rotate || elastic) for (unsigned i=0;i<jobs.size();++i) if (jobs[i].optional || jobs[i].rate_core) {
         const auto bucket=rate_group_index(jobs[i].release);
         auto& group=group_at[bucket];
-        if (group.slots.empty()) {
+        if (!group.freeze) {
             group.freeze=jobs[i].release-55*ms;
-            group.quota=settings.at("rate_quota").value(std::to_string(bucket),0);
+            if (rotate) group.quota=settings.at("rate_quota").value(std::to_string(bucket),0);
         }
-        group.slots.push_back(i);
+        if (rotate || jobs[i].rate_candidate) group.slots.push_back(i);
     }
     bool aborted=false;
     std::vector<std::thread> workers;
@@ -250,6 +268,10 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             job.log["receipt_ns"]=relative(now());
             job.log["status"]=clock.latest(s.adopted)<=job.cutoff ? "adopted" : "adopted_late";
             version=s.id; held=s.adopted; unconfirmed=0;
+            if (elastic) {
+                std::lock_guard<std::mutex> lock(mutex);
+                matched_versions[plane]=s.id;
+            }
         };
         const auto describe=[&](const Sample& s) {
             const auto t=std::max(0.,(s.position[0]-start_x[plane])/forward[plane]);
@@ -271,7 +293,9 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             const bool probe=patch && names[plane]==gate_patch.at("vehicle").get<std::string>() &&
                              relative(w.release)/ms==gate_patch.at("probe_ms").get<Ns>();
             if (probe) w.log["gate_decision"]={{"status","missing_matched_receipt"}};
-            if (rotate && w.optional) {
+            if (elastic && w.rate_core) w.log["rate_selection"]="protected";
+            if (elastic && w.optional && !w.rate_candidate) w.log["rate_selection"]="outside_window";
+            if ((rotate && w.optional) || (elastic && w.rate_candidate)) {
                 auto& group=group_at[rate_group_index(w.release)];
                 until(group.freeze);
                 std::lock_guard<std::mutex> lock(mutex);
@@ -283,8 +307,12 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                         const auto& job=jobs[i];
                         if (job.proposal_sample && job.proposed_at<=group.freeze &&
                             started-job.proposal_sample<=freshness && started+ms<job.release &&
-                            job.release+55*ms<=job.proposal_adopted+250*ms)
-                            ranked.push_back(i);
+                            job.release+55*ms<=job.proposal_adopted+250*ms &&
+                            (!elastic || (job.proposal_latest<=group.freeze &&
+                                         job.proposal_version==matched_versions[job.owner]))) {
+                            if (!elastic || job.rate_score>0.) ranked.push_back(i);
+                            else jobs[i].log["rate_selection"]="no_request";
+                        }
                     }
                     std::sort(ranked.begin(),ranked.end(),[&](unsigned a,unsigned b){
                         return std::make_tuple(-jobs[a].rate_score,jobs[a].release,a)<
@@ -293,8 +321,38 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                     int filled=0;
                     for (const auto i:ranked) {
                         auto& job=jobs[i];
-                        const char* outcome="quota";
-                        if (filled<group.quota) {
+                        const char* outcome=elastic ? "budget_or_time" : "quota";
+                        if (elastic) {
+                            const auto check_at=now();
+                            const auto first=cursor;
+                            const auto begin=std::max(busy_until,relative(check_at)/1000);
+                            const auto current=[&](Ns t) {
+                                return !aborted && job.proposal_version==matched_versions[job.owner] &&
+                                    t-job.proposal_sample<=freshness && t+ms<job.release && t-started<ms;
+                            };
+                            if (rate_used>=rate_limit || required+job.cost>budget) outcome="whole_budget";
+                            else if (!current(check_at) || i<first) outcome="decision_expired";
+                            else if (i-first>=128) outcome="scan_limit";
+                            else {
+                                const auto result=fleet24::check(ends,first,i,begin,[&](std::size_t k){
+                                    if (k-first==128) return fleet24::Slot{0,0,1};
+                                    return slot(k,k==i || jobs[k].active?jobs[k].service:0);
+                                },rebuild);
+                                const auto commit=now();
+                                outcome=result.fits ? "decision_expired" : result.end-first==128 ?
+                                    "scan_limit" : "calendar_rejected";
+                                if (result.fits && current(commit)) {
+                                    std::copy(rebuild.begin(),rebuild.end(),ends.begin()+first);
+                                    job.active=true; ++filled; ++rate_used; required+=job.cost;
+                                    job.log["period_ms"]=90;
+                                    outcome="installed";
+                                }
+                                job.log["rate_check"]={{"cursor",first+1},{"busy_until_us",busy_until},
+                                    {"begin_us",begin},{"checked",rebuild.size()},{"fits",result.fits},
+                                    {"end",result.end+1},{"at_ns",relative(check_at)},{"commit_ns",relative(commit)},
+                                    {"elapsed_us",(commit-check_at)/1000}};
+                            }
+                        } else if (filled<group.quota) {
                             const auto begin=std::max(busy_until,relative(now())/1000);
                             outcome="calendar_or_budget";
                             if (i>=cursor && i-cursor<128 && required+job.cost<=budget && now()-started<ms) {
@@ -316,6 +374,11 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                     for (auto i:ranked) visible.push_back(jobs[i].tag);
                     jobs[group.slots.front()].log["rate_group"]={{"frozen_ns",relative(group.freeze)},
                         {"budget",group.quota},{"filled",filled},{"eligible",visible},{"elapsed_us",(now()-started)/1000}};
+                    if (elastic) {
+                        auto& log=jobs[group.slots.front()].log["rate_group"];
+                        log["budget"]=rate_limit; log["whole_used"]=rate_used;
+                        log["started_ns"]=relative(started);
+                    }
                     for (auto i:group.slots) if (!jobs[i].log.count("rate_selection"))
                         jobs[i].log["rate_selection"]="state_missing_or_stale";
                 }
@@ -472,21 +535,41 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                                             {"ey_m",ey},{"slope_mps",slope},{"projected_gate_y_m",projected},{"eta_s",eta},
                                             {"model",pick.id},{"calls",pick.calls},{"mid_tag",mid.tag},{"end_tag",end.tag}};
                                     }
-                                    if (rotate && !w.optional && k+1<lane.size() && jobs[lane[k+1]].optional &&
+                                    if ((rotate || elastic) && !w.optional && k+1<lane.size() && jobs[lane[k+1]].optional &&
+                                        (!elastic || jobs[lane[k+1]].rate_candidate) &&
                                         clock.latest(s.adopted)<=w.cutoff) {
                                         const auto state=describe(s);
-                                        const double drift=state.second*.180/.08;
+                                        const auto t_sample=clock.earliest(s.stamp);
+                                        const double h=elastic ? double(w.release+180*ms-t_sample)/1.e9 : .180;
+                                        double ey=0., future=0., growth=state.second*.180;
+                                        if (elastic) {
+                                            const auto ref=guides[plane].evaluate((s.position[0]-start_x[plane])/5.);
+                                            const auto next=guides[plane].evaluate((s.position[0]+s.velocity[0]*h-start_x[plane])/5.);
+                                            ey=s.position[1]-ref.position[1];
+                                            future=s.position[1]+s.velocity[1]*h-next.position[1];
+                                            growth=std::max(0.,std::abs(future)-std::abs(ey));
+                                        }
                                         std::lock_guard<std::mutex> lock(mutex);
                                         auto& mid=jobs[lane[k+1]];
                                         mid.proposed_at=now();
-                                        mid.proposal_sample=clock.earliest(s.stamp);
+                                        mid.proposal_sample=t_sample;
+                                        mid.proposal_latest=clock.latest(s.stamp);
                                         mid.proposal_adopted=clock.earliest(s.adopted);
+                                        mid.proposal_version=s.id;
+                                        const double drift=growth/.08;
                                         mid.rate_score=.75*drift*drift-price*mid.cost/100.;
                                         mid.log["rate_proposal"]={{"anchor",w.tag},{"gain",mid.rate_score},
                                             {"growth_mps",state.second},{"group",state.first},
                                             {"visible_ns",relative(mid.proposed_at)},{"sample_ns",relative(mid.proposal_sample)}};
+                                        if (elastic) {
+                                            auto& p=mid.log["rate_proposal"];
+                                            p["state_tag"]=s.id; p["sample_latest_ns"]=relative(mid.proposal_latest);
+                                            p["adopted_ns"]=relative(mid.proposal_adopted);
+                                            p["position"]=s.position; p["velocity"]=s.velocity;
+                                            p["h_s"]=h; p["ey_m"]=ey; p["predicted_ey_m"]=future; p["growth_m"]=growth;
+                                        }
                                     }
-                                    if (joint && !rotate && !w.optional && k+2<lane.size() && clock.latest(s.adopted)<=w.cutoff) {
+                                    if (joint && !rotate && !elastic && !w.optional && k+2<lane.size() && clock.latest(s.adopted)<=w.cutoff) {
                                         const auto started=now();
                                         const auto state=describe(s);
                                         auto& mid=jobs[lane[k+1]];

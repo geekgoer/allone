@@ -29,14 +29,20 @@ def write_specs(output, joint, timing=False):
         (output/file).write_text(json.dumps(spec)+'\n', encoding='utf-8')
 
 
+def remote_shell(args, command):
+    board = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', args.board, command]
+    return ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',*getattr(args,'jump_options',()),
+            args.jump, shlex.join(board)] if args.jump else board
+
+
 def remote(args, spec):
     extra = ['--whole-model-study'] if getattr(args,'whole_model_study',False) else []
     if getattr(args,'joint18',False):
         extra = ['--joint18']
-    board = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', args.board,
-             shlex.join(['exec', args.binary, args.sim_host, str(args.port), spec,*extra])]
-    return ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',*getattr(args,'jump_options',()),
-            args.jump, shlex.join(board)] if args.jump else board
+    command=shlex.join(['exec', args.binary, args.sim_host, str(args.port), spec,*extra])
+    if getattr(args,'stage',None)=='six-elastic':
+        command='printf "FALCON_BOARD_PID=%s\\n" "$$" >&2; '+command
+    return remote_shell(args,command)
 
 
 def verify(result, joint=False, timing=None):

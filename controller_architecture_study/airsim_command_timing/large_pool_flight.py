@@ -3,6 +3,9 @@ import argparse
 from bisect import bisect_right
 from copy import deepcopy
 from pathlib import Path
+import shlex
+import subprocess
+from traceback import format_exc
 
 import numpy as np
 
@@ -12,6 +15,7 @@ from .collision_study import contact_journal
 from .fullroute_plan import gates, reference, write_json
 from .joint18_catalog import RESULTS
 from .large_pool_profile import MODELS
+from .run_central_admission import remote_shell
 from .run_fullroute import fly, read
 from .run_single_period_contrast import digest
 from .speed_ac_study import flight_score, table
@@ -68,9 +72,9 @@ def job_grid(c,config,adaptive):
     return table(c,config,adaptive)
 
 
-def run_case(out,args,client,name,c,config,profile,adaptive=False,dispatch='sigma'):
+def run_case(out,args,client,name,c,config,profile,adaptive=False,dispatch='sigma',jobs=None):
     folder=out/name
-    jobs=job_grid(c,config,adaptive)
+    if jobs is None:jobs=job_grid(c,config,adaptive)
     budget,limits=safe_budget(c,jobs,profile)
     policy=settings(c,profile,adaptive,dispatch)
     if c.get('fixed_order_calendar'):
@@ -78,6 +82,7 @@ def run_case(out,args,client,name,c,config,profile,adaptive=False,dispatch='sigm
         policy.update(fixed_order_calendar=True,joint_dispatch='edf')
         limits=check_calendar(jobs,profile,budget)
     if 'rate_quota' in c:policy['rate_quota']=c['rate_quota']
+    if 'rate_elastic' in c:policy['rate_elastic']=c['rate_elastic']
     if not limits['feasible']:
         if not folder.exists():
             folder.mkdir();write_json(folder/'not_admitted.json',dict(limits,case=c,jobs=jobs))
@@ -86,7 +91,7 @@ def run_case(out,args,client,name,c,config,profile,adaptive=False,dispatch='sigm
     allowed=profile.get('allowed_models',MODELS)
     if not all(r['model'] in allowed for r in jobs):raise ValueError('job uses an unpermitted model')
     if folder.exists():
-        if 'rate_quota' not in policy or not all((folder/f).exists() for f in (
+        if not any(k in policy for k in ('rate_quota','rate_elastic')) or not all((folder/f).exists() for f in (
                 'result.json','adoption_audit.json','tracks.json','contact.json')):
             return dict(error='incomplete first attempt')
     else:
@@ -95,7 +100,16 @@ def run_case(out,args,client,name,c,config,profile,adaptive=False,dispatch='sigm
             fly(args,client,folder,c,jobs,budget,vehicles=tuple(c['vehicles']),
                 joint18=policy,mode='PIPE')
         except Exception as exc:
-            folder.mkdir(exist_ok=True);write_json(folder/'failure.json',dict(error=repr(exc)))
+            folder.mkdir(exist_ok=True);write_json(folder/'failure.json',dict(error=repr(exc),traceback=format_exc()))
+            if getattr(args,'stage',None)=='six-elastic' and (folder/'board.log').exists():
+                log=(folder/'board.log').read_text(encoding='utf-8',errors='replace')
+                pid=next((line.split('=',1)[1] for line in log.splitlines() if line.startswith('FALCON_BOARD_PID=')),'')
+                if pid.isascii() and pid.isdigit():
+                    identity=f'$(readlink /proc/{pid}/exe 2>/dev/null)'
+                    binary=shlex.quote(args.binary)
+                    cleanup=f'if test "{identity}" = {binary}; then kill -TERM {pid}; fi'
+                    with (folder/'board_cleanup.log').open('w',encoding='utf-8') as journal:
+                        subprocess.run(remote_shell(args,cleanup),stdout=journal,stderr=journal,check=True,timeout=8)
         finally:
             write_json(folder/'contact.json',dict(events=contact_journal(args.log,offset)))
             with args.log.open('rb') as stream:
@@ -245,7 +259,7 @@ def qualify_and_formal(out,args,client,profile):
 if __name__=='__main__':
     import airsim
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('stage',choices=('develop','formal','equal-cost','six-develop','six-technical','six-closed','six-mirror','six-link','six-rate16'));parser.add_argument('out',type=Path)
+    parser.add_argument('stage',choices=('develop','formal','equal-cost','six-develop','six-technical','six-closed','six-mirror','six-link','six-rate16','six-elastic'));parser.add_argument('out',type=Path)
     parser.add_argument('--binary',required=True);parser.add_argument('--log',type=Path,required=True)
     parser.add_argument('--port',type=int,default=41593);parser.add_argument('--vitis-bridge',action='store_true')
     parser.add_argument('--retry-equal-cost-12',action='store_true');a=parser.parse_args()
@@ -274,5 +288,8 @@ if __name__=='__main__':
     elif a.stage=='six-rate16':
         from .model16_flights import fly_rate
         fly_rate(a.out,a,client,profile)
+    elif a.stage=='six-elastic':
+        from .elastic45 import fly_elastic
+        fly_elastic(a.out,a,client,profile)
     else:
         (develop if a.stage=='develop' else qualify_and_formal)(a.out,a,client,profile)

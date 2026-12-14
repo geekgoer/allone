@@ -12,20 +12,36 @@ from .run_fullroute import read
 from .speed_contact_audit import measure, paired
 
 
-def flight(folder,case,row,profile):
+def flight(folder,case,row,profile,strict_adoption=True,*,window_ms=360):
     r=measure(folder,dict(row,arm=row['key'],route=row['id'],speed='5',initial_offsets=case['initial_offsets'],
               wind={'direction':0}),dict(routes={row['id']:{'5':{'case':case}}},costs=profile['costs']))
     if not r.get('branches'):return r
     r['actual_gates']=len(r['gate_points'])
     r['expected_gates']=sum(map(len,case['gate_times']))
     books=read(folder/'adoption_audit.json')
-    arrivals={e['id']:e for v in books.values() for e in v['events'] if e['accepted'] and e['adopted_ns']}
     raw=read(folder/'result.json')
     start=raw['server_origin_ns']; jobs=raw['requests']
+    source={j['tag']:j for j in jobs}
+    matched={}; unmatched=[]
+    for v,book in books.items():
+        matches=matched.setdefault(v,{})
+        for e in book.get('events',[]):
+            if not (e['accepted'] and e['adopted_ns']):continue
+            j=source.get(e['id'],{})
+            if (j.get('vehicle')==v and 'inferred_model' in j and 'cutoff_ns' in j and
+                    e['previous']==j.get('sample_adopted_id') and e['expires_ns']==start+j['cutoff_ns'] and
+                    e['received_ns']>=start+j['release_ns']):
+                matches[e['id']]=e
+            else:
+                unmatched.append(dict(vehicle=v,event=e,raw_status=j.get('status'),
+                                      logged_release_ms=j.get('release_ms')))
+    if unmatched and strict_adoption:raise ValueError(f"Unmatched flight adoption in {row['id']}")
+    r['unmatched_adoptions']=unmatched
+    arrivals={tag:e for lane in matched.values() for tag,e in lane.items()}
     r['status_counts']=Counter(j['status'] for j in jobs)
     r['decisions']=Counter(j['joint_decision']['status'] for j in jobs if 'joint_decision' in j)
     r['model_counts']=Counter(j['inferred_model'] for j in jobs if j['tag'] in arrivals)
-    r['flow']=observed(folder,case,r,360)
+    r['flow']=observed(folder,case,r,window_ms,matched)
     r['raw237_by_aircraft']=Counter(j['vehicle'] for j in jobs if len(j.get('raw237',[]))==237)
     if r['flow']['adopted']!=len(arrivals) or r['flow']['unmatched']:
         raise ValueError(f"Unmatched flight adoption in {row['id']}")

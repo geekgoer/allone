@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory=$true)][string]$Output,
     [switch]$Pipeline,
-    [switch]$VitisBridge
+    [switch]$VitisBridge,
+    [ValidatePattern('^/tmp/tcs_[a-zA-Z0-9_]+/ps_runtime$')][string]$PsRuntime
 )
 $ErrorActionPreference='Stop'
 Set-Location -LiteralPath (Join-Path $PSScriptRoot '../..')
@@ -21,6 +22,7 @@ $files=$names | ForEach-Object { Join-Path $PSScriptRoot $_ }
 if ($LASTEXITCODE -ne 0) { throw 'Source upload failed' }
 $prev='controller_architecture_study/results/central_switchback_duel_20261207_001/build_transfer.txt'
 $cmd=(Get-Content $prev -Raw).Trim().Replace('/tmp/tcs_joint18_switchback_1yx3r6',$w).Replace('build_transfer','build_resources')
+if($PsRuntime){$cmd=$cmd.Replace('/tmp/tcs_whole_bend_build_ulqC00/ps_runtime',$PsRuntime)}
 if ($Pipeline) { $cmd=$cmd.Replace('&& bash', '&& FALCON_RESOURCE_PIPELINE=1 bash') }
 $cmd | Set-Content -Encoding ascii -LiteralPath "$o/build_command.txt"
 $ErrorActionPreference='Continue'

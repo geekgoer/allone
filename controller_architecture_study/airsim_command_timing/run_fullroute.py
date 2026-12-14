@@ -250,18 +250,28 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
                     try:
                         if not synchronized:
                             client.simPause(False)
-                        start='GO '+mode+' '+json.dumps(cfg)+'\n'
+                        compact=len(vehicles)>24
+                        payload=json.dumps(cfg,separators=(',',':')) if compact else json.dumps(cfg)
+                        start='GO '+mode+' '+payload+'\n'
                         if wind is not None or synchronized:
+                            sent=perf_counter_ns()
                             board.stdin.write(start)
                             board.stdin.close()
                             board.stdin=None
-                            first=pool.submit(board.stdout.readline).result(timeout=6)
+                            # A large scene initializes every receiver while AirSim
+                            # is still paused. This is a setup wait, before release.
+                            try:
+                                first=pool.submit(board.stdout.readline).result(timeout=12 if compact else 6)
+                            except TimeoutError as exc:
+                                raise TimeoutError('board did not report the synchronized start') from exc
                             origin=json.loads(first)['route_origin_ns']
+                            announced=perf_counter_ns()
                             if synchronized:
                                 resume=origin-5_000_000
                                 stop.wait(max(0.,(resume-perf_counter_ns())/1e9))
                                 client.simPause(False)
-                                write_json(folder/'start_clock.json',dict(release_origin_ns=origin,resumed_ns=perf_counter_ns()))
+                                write_json(folder/'start_clock.json',dict(release_origin_ns=origin,resumed_ns=perf_counter_ns(),
+                                           configure_begin_ns=sent,origin_received_ns=announced,config_bytes=len(start.encode())))
                             if wind is not None:
                                 worker=drive_spatial_wind if isinstance(wind,dict) else drive_wind
                                 wind_future=pool.submit(worker,args,stop,origin,wind,wind_records)
