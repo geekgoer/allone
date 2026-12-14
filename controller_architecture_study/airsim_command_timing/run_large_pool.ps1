@@ -1,7 +1,8 @@
 param([Parameter(Mandatory=$true)][string]$Output,
       [Parameter(Mandatory=$true)][ValidateSet('develop','device','formal','equal-cost','six-develop','six-technical','six-closed','six-mirror','six-link','six-rate16','six-elastic','six-gust45')][string]$Stage,
       [switch]$VitisBridge,
-      [switch]$RetryEqualCost12)
+      [switch]$RetryEqualCost12,
+      [switch]$Gust45Continue)
 $ErrorActionPreference='Stop'
 Set-Location -LiteralPath (Join-Path $PSScriptRoot '../..')
 $out=(Resolve-Path -LiteralPath $Output).Path
@@ -16,6 +17,10 @@ if($Stage -eq 'equal-cost') {
 }
 $board=@('-o','BatchMode=yes','-b','192.168.125.1','-o','ConnectTimeout=5','vitis-vm')
 $flyOptions=@()
+if($Gust45Continue) {
+    if($Stage -ne 'six-gust45'){throw 'Gust45Continue requires six-gust45'}
+    $flyOptions+=@('--gust45-continue')
+}
 if($RetryEqualCost12) {
     if($Stage -ne 'equal-cost'){throw 'RetryEqualCost12 requires the equal-cost stage'}
     $flyOptions+=@('--retry-equal-cost-12')

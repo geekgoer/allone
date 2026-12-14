@@ -131,7 +131,7 @@ def entry(case,name,arm,block,wind,**extra):
     return dict(id=name,arm=arm,block=block,case=case,**wind,**extra)
 
 
-def run(out,args,client,profile,row,bounds=None,require_growth=True):
+def materialize_trial(row,profile,bounds=None,require_growth=True):
     c=row['case']; arm=row['arm']; cfg=[(180,16)]*N
     if arm in ('A','Aeq'):
         c,jobs,check=fixed(c,row['fixed'],profile)
@@ -141,6 +141,11 @@ def run(out,args,client,profile,row,bounds=None,require_growth=True):
     else:
         jobs=route_jobs(c,bounds)
         c=dict(c,rate_elastic=dict(extras=EXTRAS,gust_enable=arm=='C2',require_growth=require_growth))
+    return c,jobs,cfg
+
+
+def run(out,args,client,profile,row,bounds=None,require_growth=True):
+    c,jobs,cfg=materialize_trial(row,profile,bounds,require_growth)
     folder=out/row['id']
     if not (check:=admitted(jobs,profile))['feasible']:
         if not folder.exists():

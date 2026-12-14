@@ -262,7 +262,8 @@ if __name__=='__main__':
     parser.add_argument('stage',choices=('develop','formal','equal-cost','six-develop','six-technical','six-closed','six-mirror','six-link','six-rate16','six-elastic','six-gust45'));parser.add_argument('out',type=Path)
     parser.add_argument('--binary',required=True);parser.add_argument('--log',type=Path,required=True)
     parser.add_argument('--port',type=int,default=41593);parser.add_argument('--vitis-bridge',action='store_true')
-    parser.add_argument('--retry-equal-cost-12',action='store_true');a=parser.parse_args()
+    parser.add_argument('--retry-equal-cost-12',action='store_true')
+    parser.add_argument('--gust45-continue',action='store_true');a=parser.parse_args()
     a.sim_host='192.168.77.1';a.jump='vitis-vm';a.board='axu3egb';a.remote_dir='/home/root/tcs_dnn_actions_20261201_001/validated'
     a.jump_options=('-b','192.168.125.1');a.joint18=True
     if a.vitis_bridge:
@@ -292,7 +293,10 @@ if __name__=='__main__':
         from .elastic45 import fly_elastic
         fly_elastic(a.out,a,client,profile)
     elif a.stage=='six-gust45':
-        from .gust45 import campaign
+        if a.gust45_continue:
+            from .gust45_continue import campaign
+        else:
+            from .gust45 import campaign
         campaign(a.out,a,client,profile)
     else:
         (develop if a.stage=='develop' else qualify_and_formal)(a.out,a,client,profile)

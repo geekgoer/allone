@@ -42,17 +42,17 @@ def cost_figure(out,trials,stage):
 
 
 def paired_figure(out,d):
-    fig,axes=plt.subplots(1,2,figsize=(9.3,3.8),layout='constrained',sharey=True)
-    for ax,condition in zip(axes,('calm','gust')):
+    fig,axes=plt.subplots(1,3,figsize=(11,4.1),layout='constrained',sharey=True)
+    for ax,condition in zip(axes[:2],('calm','gust')):
         has_rows=False
         for offset,name in ((-.10,'C2-B'),(.10,'C2-B+')):
             selected=[r for r in d['pairs'].get(name,[]) if r['condition']==condition]
             has_rows|=bool(selected)
             for i,p in enumerate(selected):
                 cm=p['deltas']['target_min']; x=p['block']+offset;c=COLOR['B+' if name.endswith('+') else 'C2']
-                word='现场减预排' if not name.endswith('+') else '现场减等量预排'
+                word='现场减预排' if not name.endswith('+') else '现场减预排加 19 条'
                 label=dict(label=word) if i==0 else {}
-                if cm is None or not p['finished']:
+                if cm is None or not p['target_valid']:
                     ax.scatter(x,.06,color=c,marker='x',transform=ax.get_xaxis_transform(),**label)
                 else:
                     ax.scatter(x,cm,edgecolors=c,facecolors=c if p['strict'] else 'none',s=45,**label)
@@ -61,7 +61,16 @@ def paired_figure(out,d):
         ax.set(xlabel='冻结区组',title='无风' if condition=='calm' else '突风',xticks=range(1,7),xlim=(.6,6.4))
         if ax.get_legend_handles_labels()[0]:ax.legend(frameon=False,fontsize=8)
     axes[0].set_ylabel('目标 15 门中最紧净空差（cm）')
-    fig.suptitle('正式首跑 · 实心为严格可比，空心为条件超差，叉号为缺失')
+    ax=axes[-1]
+    for block in range(1,7):
+        s=d['gust_interaction'].get(str(block),{});delta=s.get('delta_cm')
+        if delta is None:
+            ax.scatter(block,.06,marker='x',color='#777',transform=ax.get_xaxis_transform())
+        else:
+            ax.scatter(block,delta,edgecolors=COLOR['C2'],facecolors=COLOR['C2'] if s['strict_qualified'] else 'none',s=45)
+    ax.axhline(0,lw=.8,color='#555');ax.grid(alpha=.2)
+    ax.set(title='突风差值减无风差值',xlabel='冻结区组',xticks=range(1,7),xlim=(.6,6.4))
+    fig.suptitle('正式首跑 · 实心符合原起点标准，空心进入主对照，叉号缺失或无效')
     save(out,fig,'02_逐区组目标门配对')
 
 
@@ -96,13 +105,25 @@ def panel(out,axcol,selection):
         axcol[3].scatter([x for x in adopts if begin-on<=x<=end+120-on],
                          [int(name=='C2') for x in adopts if begin-on<=x<=end+120-on],marker='|',s=75,color=COLOR[name])
     if j:
-        for key,value in [('状态可见',j['proposal']['visible_ns']/1e6 if j.get('proposal') else None),
+        p=j.get('proposal') or {}
+        if 'sample_ns' in p and 'sample_latest_ns' in p:
+            for ax in axcol:
+                ax.axvspan(p['sample_ns']/1e6-on,p['sample_latest_ns']/1e6-on,color=COLOR['C2'],alpha=.15)
+        for key,value in [('可见',p['visible_ns']/1e6 if p else None),
                           ('冻结',j['freeze_ns']/1e6 if j.get('freeze_ns') is not None else None),
-                          ('独有采用',j['adopt_ms']),('穿门',j['gate_ms'])]:
+                          ('独有采用',j.get('adopt_ms')),('穿门',j.get('gate_ms'))]:
             if value is None:continue
             for ax in axcol:ax.axvline(value-on,lw=.7,ls=':',color=COLOR['C2'],alpha=.7)
-            axcol[3].text(value-on,1.12,key,rotation=60 if key in ('状态可见','冻结') else 25,fontsize=7)
-    axcol[0].set_title(f"{r['id']} · {v}"+(' · 无独有采用' if not j else ''))
+            if key in ('可见','冻结'):
+                left=key=='可见'
+                axcol[3].annotate(key,(value-on,1.08),xytext=(-6 if left else 6,18),
+                                  textcoords='offset points',ha='right' if left else 'left',
+                                  va='bottom',fontsize=7,
+                                  arrowprops=dict(arrowstyle='-',color=COLOR['C2'],lw=.55))
+            else:
+                axcol[3].text(value-on,1.12,key,rotation=25,fontsize=7)
+    text=f" · {j['status']}" if j and j.get('adopt_ms') is None else ''
+    axcol[0].set_title(f"{r['id']} · {v}"+(' · 无独有采用' if not j else text))
     axcol[3].set(xlabel='距首个非零风台阶返回（ms）',yticks=[0,1],yticklabels=['B','C2'],ylim=(-.35,1.7),
                  xlim=(begin-on,end-on+175))
     for ax,label in zip(axcol,('横风（m/s）','带符号横偏（cm）','相对参考横速（m/s）','飞控采用')):
@@ -116,18 +137,58 @@ def timing_figure(out,trials):
         if r['arm']!='C2' or r['condition']!='gust' or not r.get('wind',{}).get('valid'):continue
         base=trials.get(r['id'].split('_C2')[0]+'_B')
         if base is None or not base.get('finished'):continue
-        choices=[j for j in r.get('unique',[]) if j['target_member'] and j['before_target'] and j['after_wind']]
+        choices=[j for j in r.get('unique',[]) if j['target_member'] and j['after_wind_before_gate'] and j['postwind_state']]
         j=min(choices,key=lambda x:x['adopt_ms']) if choices else None
-        m=(r.get('target_min') or 0)-(base.get('target_min') or 0)
+        m=r.get('target_min')-base.get('target_min') if r.get('target_min') is not None and base.get('target_min') is not None else None
         potential.append((r,base,j,m))
     potential.sort(key=lambda p:(not p[0]['id'].startswith('formal'),p[0]['id']))
     example=next((p for p in potential if p[2]),None)
-    negative=next((p for p in potential if p!=example and (p[3]<=0 or not p[2])),None)
+    negative=next((p for p in potential if p!=example and (not p[2] or p[3] is not None and p[3]<=0)),None)
+    if negative and not negative[2]:
+        r,b,_,m=negative
+        raw=read(out/r['id']/'result.json')
+        options=[j for j in raw['requests'] if j.get('rate_gate')==2 and j['vehicle'] in r['targets']]
+        if options:
+            j=max(options,key=lambda x:x.get('rate_proposal',{}).get('gain',-1))
+            label={'gate_limit':'该门已有一次新增','no_request':'未达到申请条件','no_threshold':'缺少阈值',
+                   'state_missing_or_stale':'状态未到或过期','calendar_rejected':'日历拒绝','installed':'已安装'}
+            negative=(r,b,dict(vehicle=j['vehicle'],gate_ms=r['target_crossings_ms'][j['vehicle']],
+                               status=label.get(j.get('rate_selection'),'无独有采用'),proposal=j.get('rate_proposal')),m)
     fig,axs=plt.subplots(4,2,figsize=(11,7),layout='constrained',sharex='col')
     for axes,item in zip(axs.T,(example,negative)):
         panel(out,axes,item[:3] if item else (None,None,None))
     fig.suptitle('突风、实际偏差与飞控采用 · 同布局各自以起风时刻对齐')
     save(out,fig,'03_风后状态与真板命令采用')
+
+
+def sensitivity_figure(out,d):
+    fig,axes=plt.subplots(1,2,figsize=(9.3,4.0),layout='constrained')
+    from .gust45_continue import PREVIOUS
+    natural={'bend_cm':[],'target_min':[]}
+    prior=PREVIOUS/'audit.json'
+    if prior.exists():
+        t=read(prior)['trials']
+        for revision in (0,1):
+            for shape in (1,2):
+                a,b=[t.get(f'technical_{revision}_{shape}_{i}',{}) for i in (1,2)]
+                for k,ds in natural.items():
+                    if a.get(k) is not None and b.get(k) is not None:ds.append(abs(b[k]-a[k]))
+    for ax,(label,weather,k,title,color) in zip(axes,(('B-A','calm','bend_cm','无风 · 预排减全程固定',COLOR['B']),
+                                                     ('C2-B','gust','target_min','突风 · 在线减预排',COLOR['C2']))):
+        rows=[p for p in d['pairs'].get(label,[]) if p['condition']==weather and p['main'] and
+              (k!='target_min' or p['target_valid']) and p['initial']['max_dx_cm'] is not None and p['deltas'][k] is not None]
+        for p in rows:
+            x=p['initial']['max_dx_cm'];y=p['deltas'][k]
+            ax.scatter(x,y,edgecolors=color,facecolors=color if p['strict'] else 'none',s=45)
+            ax.annotate(str(p['block']),(x,y),xytext=(4,4),textcoords='offset points')
+        if natural[k]:
+            h=max(natural[k]);ax.axhspan(-h,h,color='#77919b',alpha=.13,label=f'旧同表波动上沿，{len(natural[k])} 对')
+            ax.legend(frameon=False,loc='best',fontsize=8)
+        ax.axvline(3.5,ls='--',lw=.9,color='#999');ax.axhline(0,lw=.8,color='#555');ax.grid(alpha=.2)
+        ax.set(xlabel='45 架中最大沿航向起点差（cm）',ylabel='整弯横偏差（cm）' if k=='bend_cm' else '目标最紧净空差（cm）',title=title)
+        if not rows:ax.text(.5,.5,'无可用配对',ha='center',transform=ax.transAxes)
+    fig.suptitle('每个点是一对首跑 · 实心满足 45 架原起点门槛')
+    save(out,fig,'04_起点敏感性')
 
 
 def startup_figures(out):
@@ -176,6 +237,7 @@ def plot(out):
     if stage=='formal':
         paired_figure(out,d)
         timing_figure(out,trials)
+        sensitivity_figure(out,d)
     else:
         startup_figures(out)
 

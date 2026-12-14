@@ -184,7 +184,8 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
     if joint18 is not None:
         cfg['joint18']=joint18
     synchronized='route_finish_ms' in case
-    trial_id=folder.name if getattr(args,'stage',None)=='six-gust45' else None
+    resume45=getattr(args,'gust45_continue',False)
+    trial_id=getattr(args,'trial_nonce',folder.name) if getattr(args,'stage',None)=='six-gust45' else None
     if trial_id:cfg['trial_id']=trial_id
     if synchronized:
         cfg.update(speed_study=True,route_finish_ms=case['route_finish_ms'])
@@ -227,6 +228,7 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
                     objects.append(entry)
                 write_json(folder/'gates.json',objects)
                 client.simPause(True)
+                paused={}
                 for i,name in enumerate(vehicles):
                     initial=airsim.KinematicsState()
                     pos=reference(case['layouts'][i],0)
@@ -238,6 +240,16 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
                     initial.position=airsim.Vector3r(*(float(x) for x in pos))
                     initial.linear_velocity=airsim.Vector3r(*(float(x) for x in vel))
                     client.simSetKinematics(initial,True,vehicle_name=name)
+                    if resume45:
+                        paused[name]=dict(position=list(map(float,pos)),velocity=list(map(float,vel)),quaternion=[1.,0.,0.,0.])
+                if resume45:
+                    for name in vehicles:
+                        sample=client.getMultirotorState(vehicle_name=name)
+                        k=sample.kinematics_estimated
+                        paused[name]['paused_estimate']=dict(sim_ns=sample.timestamp,
+                            position=k.position.to_numpy_array().tolist(),velocity=k.linear_velocity.to_numpy_array().tolist(),
+                            quaternion=[getattr(k.orientation,n+'_val') for n in 'wxyz'])
+                    write_json(folder/'paused_state.json',paused)
                 if joint18 is not None:
                     for name in vehicles:
                         client.client.call('falconFeatureAuditBegin',name)
