@@ -93,6 +93,18 @@ def score(folder):
     if 'gate_risk' in cfg['joint18']:
         for j in rows:
             d=j.get('risk_decision',{})
+            if d.get('status')=='timing_installed':
+                old,new=(d['timing'][k] for k in ('original_tag','selected_tag'))
+                win=planned[j['tag']-1]['risk_window']
+                allowed={i+1 for i in win['timing_slots']}
+                if old not in expected or new in expected or old not in allowed or new not in allowed or \
+                        planned[old-1]['logical_job_id']!=planned[new-1]['logical_job_id'] or \
+                        rows[new-1].get('timing_application')!=j['tag'] or \
+                        expected[old]!=planned[new-1]['model']:
+                    raise ValueError('timing switch violates the logical reservation')
+                expected[new]=expected.pop(old)
+                edits.append(new)
+                continue
             if d.get('status')!='installed':
                 continue
             arm=d['selected_action']

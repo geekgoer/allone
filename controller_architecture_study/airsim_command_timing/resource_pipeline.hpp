@@ -289,6 +289,9 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         std::string key;
         Sample sample{};
         Ns visible=0;
+        std::vector<unsigned> timing_slots;
+        unsigned selected=0;
+        int nominal_ms=0, gate_ms=0;
     };
     struct RiskBatch {
         Ns freeze=0;
@@ -315,20 +318,39 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         if (!row.count("risk_window")) continue;
         const auto& opt=row.at("risk_window");
         const unsigned mid=opt.at("mid"), second=opt.at("second");
+        const auto positions=opt.value("timing_slots",std::vector<unsigned>{});
+        const bool timing=!positions.empty();
         const int gate=opt.at("gate");
         auto& w=jobs[i];
         require(risk_enabled && i<mid && mid<second && second<jobs.size() &&
-                jobs[mid].optional && !w.optional && !jobs[second].optional &&
-                w.model==16 && jobs[mid].model==16 && jobs[second].model==16 &&
+                (timing || jobs[mid].optional) && !w.optional && !jobs[second].optional &&
+                w.model==16 && (timing || jobs[mid].model==16) && jobs[second].model==16 &&
                 w.owner==jobs[mid].owner && w.owner==jobs[second].owner &&
-                jobs[mid].release==w.release+90*ms && jobs[second].release==w.release+180*ms &&
+                (timing || jobs[mid].release==w.release+90*ms) && jobs[second].release==w.release+180*ms &&
                 gate>=1 && gate<=3,"invalid gate risk edit");
         gate_risk::Frame frame{triple(opt.at("center")),opt.at("nx"),opt.at("ny"),opt.at("half_width"),
                                opt.at("half_height"),opt.at("body")};
         w.risk_index=int(risk_options.size());
         risk_options.push_back({i,mid,second,gate,frame,opt.at("key").get<std::string>(),{},0});
+        if (timing) {
+            auto& option=risk_options.back();
+            option.timing_slots=positions;
+            option.nominal_ms=opt.at("nominal_ms");
+            option.gate_ms=opt.at("nominal_gate_ms");
+            unsigned active=0;
+            require(positions.size()<=3 && std::is_sorted(positions.begin(),positions.end()),
+                    "invalid timing positions");
+            for (const auto k:positions) {
+                require(i<k && k<second && jobs[k].owner==w.owner &&
+                        jobs[k].release>=w.release+60*ms && jobs[k].release<=jobs[second].release-60*ms,
+                        "timing slot violates neighboring mandatory updates");
+                if (jobs[k].active) { option.selected=k; ++active; }
+                else require(jobs[k].model==16,"timing alternative must use model 16");
+            }
+            require(active==1 && option.selected==mid,"expected one committed timing slot");
+        }
         if (risk_batches.empty() ||
-            w.release-55*ms-risk_batches.back().freeze>=24*ms)
+            w.release-55*ms-risk_batches.back().freeze>=(timing?1:24*ms))
             risk_batches.push_back({w.release-55*ms,false,{}});
         risk_membership.push_back(risk_batches.size()-1);
         risk_batches.back().indices.push_back(w.risk_index);
@@ -373,6 +395,25 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                 {"y_m",z.y},{"z_m",z.z},{"ey_m",z.ey},{"vy_mps",z.vy},{"margin_m",z.margin},
                 {"threshold_m",risk_threshold},{"cost_before_us",required},{"mid_tag",jobs[r.mid].tag},
                 {"second_tag",jobs[r.second].tag}};
+            if (!r.timing_slots.empty()) {
+                const auto progress=(s.position[0]-start_x[first.owner])/forward[first.owner];
+                const double sample_ms=double(relative(clock.earliest(s.stamp)))/ms;
+                const double progress_error=sample_ms-1000.*progress;
+                const double normal_error=sample_ms+1000.*z.tau-r.gate_ms;
+                const auto timing_mode=risk_spec.value("timing_mode",std::string("observe"));
+                const double error=risk_spec.value("error_method",std::string("progress"))=="normal"
+                    ? normal_error : progress_error;
+                audit["timing"]={{"nominal_ms",r.nominal_ms},{"original_tag",jobs[r.selected].tag},
+                    {"progress_error_ms",progress_error},{"normal_error_ms",normal_error},{"error_ms",error}};
+                audit["status"]="timing_observed";
+                if (timing_mode=="observe") continue;
+                audit["status"]="timing_no_supported_action";
+                const auto effects=risk_effects.value(r.key,Json::array());
+                if (effects.empty()) continue;
+                audit["status"]="timing_candidate_cap";
+                targets.push_back({i,z});
+                continue;
+            }
             audit["status"]="outside_prediction_range";
             if (z.tau>1.8 || lead<.20) continue;
             current_risk[first.owner]=z.margin;
@@ -392,6 +433,71 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             auto& r=risk_options[target.index];
             auto& first=jobs[r.first]; auto& mid=jobs[r.mid]; auto& second=jobs[r.second];
             auto& audit=first.log["risk_decision"];
+            if (!r.timing_slots.empty()) {
+                const auto mode=risk_spec.value("timing_mode",std::string("observe"));
+                const double error=audit["timing"]["error_ms"];
+                const auto effects=risk_effects.at(r.key);
+                const auto old=r.selected;
+                const int prior=int(relative(jobs[old].release)/ms)-r.nominal_ms;
+                audit["status"]="timing_retain_no_gain";
+                double best=0.;
+                unsigned replacement=old;
+                for (const auto& effect:effects) {
+                    if (effect.at("prior_ms").get<int>()!=prior ||
+                        error<effect.at("min_error_ms").get<double>() ||
+                        error>effect.at("max_error_ms").get<double>()) continue;
+                    const auto shift=effect.at("shift_ms").get<int>();
+                    const auto gain=effect.at("gain_cm").get<double>();
+                    for (const auto k:r.timing_slots)
+                        if (int(relative(jobs[k].release)/ms)==r.nominal_ms+shift && k!=old && gain>best) {
+                            best=gain;
+                            replacement=k;
+                        }
+                }
+                if (replacement==old) continue;
+                audit["timing"]["proposed_tag"]=jobs[replacement].tag;
+                audit["timing"]["gain_cm"]=best;
+                if (mode=="shadow") {audit["status"]="timing_shadow"; continue;}
+                const auto from=cursor;
+                const auto last=std::max(old,replacement);
+                const auto begin=std::max(busy_until,relative(now())/1000);
+                const auto alive=[&](Ns t) {
+                    return !aborted && r.sample.id==matched_versions[first.owner] &&
+                        t-clock.earliest(r.sample.stamp)<=freshness && t+ms<first.release && t-started<ms &&
+                        !jobs[old].ready && !jobs[old].dispatched && !jobs[old].retired &&
+                        !jobs[replacement].ready && !jobs[replacement].dispatched && !jobs[replacement].retired;
+                };
+                if (installed || gate_used[first.owner][r.gate]) {audit["status"]="timing_already_edited";continue;}
+                if (!alive(now()) || std::min(old,replacement)<from) {audit["status"]="timing_frozen";continue;}
+                if (last-from>=128) {audit["status"]="timing_scan_limit";continue;}
+                require(jobs[old].active && !jobs[replacement].active &&
+                        jobs[old].cost==jobs[replacement].cost && jobs[old].model==jobs[replacement].model,
+                        "timing switch must preserve model and reservation");
+                const auto checked=fleet24::check(ends,from,last,begin,[&](std::size_t k) {
+                    if (k-from==128) return fleet24::Slot{0,0,1};
+                    return slot(k,k==replacement || (k!=old && jobs[k].active && !jobs[k].dispatched)
+                        ? jobs[k].service : 0);
+                },rebuild);
+                const auto commit=now();
+                audit["local_check"]={{"cursor",from+1},{"last_edit",last+1},{"begin_us",begin},
+                    {"checked",rebuild.size()},{"end",checked.end+1},{"fits",checked.fits}};
+                if (!checked.fits || !alive(commit)) {
+                    audit["status"]=!checked.fits ? (checked.end-from==128 ? "timing_scan_limit" : "timing_calendar") : "timing_frozen";
+                    continue;
+                }
+                std::copy(rebuild.begin(),rebuild.end(),ends.begin()+from);
+                jobs[old].active=false;
+                jobs[replacement].active=true;
+                jobs[replacement].log["timing_application"]=first.tag;
+                r.selected=replacement;
+                gate_used[first.owner][r.gate]=true;
+                installed=true;
+                audit["timing"]["selected_tag"]=jobs[replacement].tag;
+                audit["commit_ns"]=relative(commit);
+                audit["cost_after_us"]=required;
+                audit["status"]="timing_installed";
+                continue;
+            }
             audit["status"]="no_applicable_effect";
             auto candidates=Json::array();
             std::vector<gate_risk::Benefit> moves;

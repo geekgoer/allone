@@ -198,6 +198,9 @@ def recheck(out):
 
 
 def campaign(out,args,client,profile):
+    if (out/'gate3_freeze.json').is_file():
+        from .gate3_timing import campaign as timing_campaign
+        return timing_campaign(out,args,client,profile)
     validation=out/'action_validation.json'
     if validation.is_file():
         rows=read(validation)['rows']
