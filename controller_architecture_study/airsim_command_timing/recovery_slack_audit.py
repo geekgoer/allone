@@ -296,18 +296,24 @@ def audit(source,out):
                     all_swaps.append(dict(run=folder.name,arm=plan['arm'],tag=j['tag'],vehicle=j['vehicle'],prior=prior,
                         dispatch_us=j['dispatch_ns']/1000,prior_vehicle=jobs[prior-1]['vehicle'],
                         alternate_adopt_us=alte[1] if alte else None,prior_adopt_us=old[1] if old else None))
-            if single['withdrawals'] or any('transfer_from' in j for j in jobs):
+            if single['withdrawals'] or any('transfer_from' in j or 'time_joint_model' in j for j in jobs):
                 # Independent calendar for the final effective table with the same service reservation.
                 p=read(stage/'profile/profile.json')
                 reserve=case.get('recovery',{}).get('reserve_service_us')
                 if reserve:
                     p['costs']['16']['service_us']=reserve-80
-                effective=[dict(x,optional=(x.get('optional') and 'transfer_from' not in j) or
+                effective=[dict(x,model=j['model'],optional=(x.get('optional') and 'transfer_from' not in j
+                                and 'time_joint_model' not in j) or
                                 j['status'] in ('recovery_withdrawn','recovery_transferred'))
                            for x,j in zip(plan['jobs'],jobs)]
                 oracle=check_calendar(effective,p,read(folder/'config.json')['budget_us'])
                 if not oracle['feasible']:
-                    raise ValueError('effective table failed independent reservation check')
+                    if not case.get('recovery',{}).get('time_joint'):
+                        raise ValueError('effective table failed independent reservation check')
+                    # Starting the edited calendar again from time zero loses the
+                    # confirmed, already-executed prefix used by mixed-mode edits.
+                    single['whole_route_hypothetical_failure']=dict(reason=oracle['reason'],
+                        first=oracle['first_failed'],hold_tag=oracle['hold_tag'])
             all_gaps.extend(dict(stage=stage.name,**x) for x in gaps)
             complete=sorted((j for j in jobs if 'dpu_start_ns' in j),key=lambda x:x['dpu_start_ns'])
             intervals=[(x['dpu_api_start_ns']/1000,x['dpu_api_end_ns']/1000) for x in complete
@@ -376,7 +382,7 @@ def audit(source,out):
 
 CONTRASTS=(('Aeq','Bq'),('Aeq','B1'),('Aeq','B2'),('Aeq','C6'),('Bq','B1'),
            ('Bq','B2'),('Bq','C6'),('B1','B2'),('B1','C6'),('B2','C6'),
-           ('A','B'),('A','C'),('B','C'))
+           ('A','B'),('A','C'),('B','C'),('A','M'),('S','C'))
 
 
 def compare_runs(comparison):

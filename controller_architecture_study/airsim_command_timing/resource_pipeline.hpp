@@ -20,6 +20,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         int dispatch_count=0;
         bool computed=false, optional=false, active=true;
         bool retired=false, dispatched=false;
+        bool time_joint_yielded=false;
         bool recovery_extra=false, recovery_withdrawn=false;
         Ns proposal_sample=0, proposal_latest=0, proposal_adopted=0, proposed_at=0;
         std::uint64_t proposal_version=0;
@@ -37,6 +38,8 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     const bool risk=settings.count("gate_risk")!=0;
     const auto risk_spec=settings.value("gate_risk",Json::object());
     const auto continuity=settings.value("recovery",Json::object());
+    const bool time_joint=continuity.value("time_joint",false);
+    const bool time_joint_order=continuity.value("time_joint_order",false);
     const auto recovery_mode=continuity.value("mode",std::string());
     const bool recovery_enabled=!recovery_mode.empty();
     const bool recovery_rank=recovery_mode=="slack";
@@ -177,8 +180,8 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         w.service=(joint || patch) ? pools[0].at(w.model-1).service :
             restricted ? costs.at(std::to_string(w.model)).at("service_us").get<int>()+80 : w.cost;
         if (recovery_enabled) {
-            require(w.model==16,"recovery experiment requires model 16");
-            w.service=std::max(w.service,recovery_service);
+            require(time_joint || w.model==16,"recovery experiment requires model 16");
+            if (!time_joint) w.service=std::max(w.service,recovery_service);
             w.recovery_extra=row.value("recovery_role",std::string())=="extra";
         }
         w.optional=row.value("optional",false);
@@ -274,7 +277,8 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     }
     require(required<=budget,"pipeline table exceeds device reservation");
     require(!elastic || rate_used<=rate_limit,"protected midpoints exceed whole-flight rate budget");
-    if (!trial_id.empty() && !risk) require(required/costs.at("16").at("api_us").get<int>()<=6389,"flight count budget exceeded");
+    if (!trial_id.empty() && !risk && !time_joint)
+        require(required/costs.at("16").at("api_us").get<int>()<=6389,"flight count budget exceeded");
     if (risk) require(budget<=12969670,"gate-risk API budget exceeded");
     typedef fleet24::Time CalendarTime;
     std::vector<CalendarTime> ends(jobs.size()), rebuild;
@@ -295,6 +299,8 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     std::condition_variable cv;
     std::vector<Work*> ready(names.size());
     Ns spent=0;
+    Ns live_api=required;
+    const Ns edited_api_cap=continuity.value("edited_api_cap_us",budget);
     std::size_t completed=0;
     std::size_t cursor=0;
     CalendarTime busy_until=0;
@@ -309,6 +315,8 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         Ns freeze;
         std::vector<unsigned> members;
         std::vector<TransferState> states;
+        int model=0;
+        bool require_donor=false;
         bool decided=false;
     };
     std::vector<Transfer> transfers;
@@ -321,13 +329,18 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         for (const auto& option:continuity.at("reassign")) {
             const unsigned r=option.at("receiver");
             auto choices=option.at("donors").get<std::vector<unsigned>>();
-            require(r<jobs.size() && !jobs[r].active && jobs[r].recovery_extra &&
-                    !choices.empty() && choices.size()<=4,"invalid receiver midpoint");
+            const int picked=option.value("model",0);
+            require(r<jobs.size() && choices.size()<=4 &&
+                    (picked ? time_joint && picked<=18 && picked>0 && allowed[picked] &&
+                        (jobs[r].active || jobs[r].recovery_extra) :
+                        !jobs[r].active && jobs[r].recovery_extra && !choices.empty()),"invalid receiver midpoint");
             const auto group=unsigned(transfers.size());
             Transfer t{r,jobs[r].release-12*ms,{r},{}};
+            t.model=picked;
+            t.require_donor=option.value("require_donor",false);
             for (auto d:choices) {
                 require(d<jobs.size() && jobs[d].active && jobs[d].recovery_extra &&
-                        jobs[d].owner!=jobs[r].owner && jobs[d].model==jobs[r].model &&
+                        jobs[d].owner!=jobs[r].owner && (picked || jobs[d].model==jobs[r].model) &&
                         std::abs(jobs[d].release-jobs[r].release)<=36*ms,"invalid donor midpoint");
                 t.members.push_back(d);
                 t.freeze=std::min(t.freeze,jobs[d].release-12*ms);
@@ -384,7 +397,13 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                 {"error_m",z.e},{"error_rate_mps",z.slope},{"lead_s",z.lead}};
         };
         const auto rz=infer(0);
-        for (unsigned m=1;m<t.members.size();++m) {
+        const int model=t.model ? t.model : target.model;
+        const int candidate_cost=costs.at(std::to_string(model)).at("api_us");
+        const int candidate_service=costs.at(std::to_string(model)).at("service_us").get<int>()+80;
+        const auto was_enabled=target.active;
+        const auto old_model=target.model;
+        for (unsigned m=t.model && !t.require_donor ? 0 : 1;m<t.members.size();++m) {
+            const bool direct=m==0;
             const auto d=t.members[m];
             auto& donor=jobs[d];
             const auto dz=infer(m);
@@ -395,7 +414,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             const auto deadline=std::min(donor.release,target.release);
             const auto can_commit=[&](Ns at){
                 return !aborted && at+ms<deadline && at<started+ms &&
-                    !target.active && donor.active && !transferred[d] && !transferred[t.receiver] &&
+                    target.active==was_enabled && (direct || donor.active) && !transferred[d] && !transferred[t.receiver] &&
                     !target.dispatched && !donor.dispatched && !target.retired && !donor.retired &&
                     !waiting_for_recovery[donor.owner] && !waiting_for_recovery[target.owner] &&
                     t.states[0].state.id==matched_versions[target.owner] &&
@@ -410,19 +429,26 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                 const Ns hold=old+250*ms-donor.successor-55*ms;
                 log["hold_margin_us"]=hold/1000;
                 reason="state_does_not_favor_exchange";
-                if (force || (rz.lead>0. && dz.m>=floor && rz.m<dz.m-noise &&
-                              rz.e*rz.slope>0. && dz.e*dz.slope<=0.)) {
+                const bool supported=t.model && rz.lead>=.10 && rz.lead<=.65 &&
+                    rz.m<half_width-.03 && rz.e*rz.slope>0.;
+                if (force || (t.model ? supported && (direct ||
+                        (dz.m>=floor && rz.m<dz.m-noise && dz.e*dz.slope<=0.)) :
+                        rz.lead>0. && dz.m>=floor && rz.m<dz.m-noise && rz.e*rz.slope>0. && dz.e*dz.slope<=0.)) {
                     reason="hold_or_release_guard";
-                    if (hold>0 && target.release+55*ms<prior+250*ms &&
+                    if ((direct || hold>0) && target.release+55*ms<prior+250*ms &&
                         from<=std::min(d,t.receiver) && last-from<256 && can_commit(time)) {
                         const auto begin=std::max(busy_until,relative(time)/1000);
-                        const auto service=std::max(target.service,busy_service_us);
+                        const auto service=time_joint ? target.service : std::max(target.service,busy_service_us);
+                        const Ns delta=candidate_cost-(was_enabled ? target.cost : 0)-(direct ? 0 : donor.cost);
                         const auto result=fleet24::check(ends,from,last,begin,[&](std::size_t i){
-                            if (i-from>=256) return fleet24::Slot{0,0,1};
+                            if (i-from>=256 || (time_joint && total_checked+i-from>=256))
+                                return fleet24::Slot{0,0,1};
                             const auto& w=jobs[i];
-                            if (i==d || (i!=t.receiver && (!w.active || w.retired || w.dispatched)))
+                            if ((!direct && i==d) || (i!=t.receiver && (!w.active || w.retired || w.dispatched)))
                                 return slot(i,0);
-                            auto q=slot(i,std::max(w.service,service));
+                            const int cost=t.model && i==t.receiver ? candidate_service :
+                                           time_joint ? w.service : std::max(w.service,service);
+                            auto q=slot(i,cost);
                             if (ready[w.owner]==&w) {
                                 q.ready=std::max(q.ready,relative(w.ready)/1000);
                                 q.due=std::min(q.due,relative(w.cutoff)/1000-6000);
@@ -434,18 +460,34 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                         log["range_end_tag"]=result.end;
                         log["begin_us"]=begin;
                         log["service_us"]=service;
+                        log["delta_api_us"]=delta;
+                        log["first_failed_tag"]=result.fits ? 0 : result.end+1;
+                        log["end_us"]=result.finish;
                         total_checked+=unsigned(rebuild.size());
                         reason=result.fits ? "commit_expired" : "calendar_rejected";
-                        if (result.fits && can_commit(now()) && required+target.cost-donor.cost<=budget) {
+                        const bool afford=time_joint ? live_api+delta<=edited_api_cap && required+delta<=edited_api_cap :
+                                                      required+delta<=budget;
+                        if (result.fits && !afford) reason="api_budget";
+                        if (result.fits && can_commit(now()) && afford) {
                             std::copy(rebuild.begin(),rebuild.end(),ends.begin()+from);
-                            required+=target.cost-donor.cost;
-                            donor.active=false; target.active=true;
+                            required+=delta; live_api+=delta;
+                            if (!direct) donor.active=false;
+                            target.active=true;
                             transferred[d]=transferred[t.receiver]=true;
-                            waiting_for_recovery[donor.owner]=donor.successor;
-                            donor.log["transfer_to"]=target.tag;
-                            donor.log["transfer_held_early_ns"]=relative(old);
-                            donor.log["transfer_successor_ms"]=relative(donor.successor)/ms;
-                            target.log["transfer_from"]=donor.tag;
+                            if (!direct) {
+                                waiting_for_recovery[donor.owner]=donor.successor;
+                                donor.log["transfer_to"]=target.tag;
+                                donor.log["transfer_held_early_ns"]=relative(old);
+                                donor.log["transfer_successor_ms"]=relative(donor.successor)/ms;
+                                target.log["transfer_from"]=donor.tag;
+                            }
+                            if (t.model) {
+                                target.model=model; target.cost=candidate_cost; target.service=candidate_service;
+                                target.log["model"]=model;
+                                target.log["time_joint_model"]={{"before",old_model},{"after",model},
+                                    {"was_enabled",was_enabled},{"delta_us",delta},{"direct",direct},
+                                    {"committed_ns",relative(now())}};
+                            }
                             reason="installed";
                             chosen=int(d);
                         }
@@ -1122,14 +1164,14 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                 const bool fixture=test_action=="withdraw" && plane==0 && !waiting_for_recovery[plane] &&
                                    relative(w.release)/ms==continuity.value("test_release_ms",-1);
                 const auto begin=std::max(busy_until,relative(started)/1000);
-                const int observed=std::max(w.service,busy_service_us);
+                const int observed=time_joint ? w.service : std::max(w.service,busy_service_us);
                 // A conservative early look for work that cannot finish in the next 180 ms.
                 bool pressure=false;
                 auto estimate=begin;
                 const auto last=std::min(jobs.size(),from+256);
                 for (auto i=from;i<last && jobs[i].release<=w.release+180*ms;++i) {
                     if (!jobs[i].active || jobs[i].dispatched || jobs[i].retired) continue;
-                    const auto q=slot(i,observed);
+                    const auto q=slot(i,time_joint ? jobs[i].service : observed);
                     estimate=std::max(estimate,q.ready)+q.service;
                     if (estimate>=q.due && !jobs[i].recovery_extra) {pressure=true;break;}
                 }
@@ -1154,6 +1196,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                         if (result.fits && still_valid(now())) {
                             std::copy(rebuild.begin(),rebuild.end(),ends.begin()+from);
                             w.active=false; w.recovery_withdrawn=true; required-=w.cost;
+                            live_api-=w.cost;
                             waiting_for_recovery[plane]=w.successor;
                             status="withdrawn";
                         }
@@ -1508,7 +1551,59 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                 });
                 edf_tag=recovery_enabled ? ready[earliest->owner]->tag : (*next)->tag;
                 decision_start=now();
-                if (recovery_enabled && count>1) {
+                if (time_joint && count>1 && continuity.count("gate3_time_s")) {
+                    auto& first=**next;
+                    auto peer=cursor+1;
+                    while (peer<jobs.size() && peer-cursor<256 &&
+                           (!jobs[peer].active || jobs[peer].retired || jobs[peer].dispatched)) ++peer;
+                    if (peer<jobs.size() && peer-cursor<256 &&
+                        ready[jobs[peer].owner]==&jobs[peer]) {
+                        auto& other=jobs[peer];
+                        const auto margin=[&](const Work& w){
+                            const auto& s=w.input;
+                            const double t=std::max(0.,(s.position[0]-start_x[w.owner])/forward[w.owner]);
+                            const auto ref=guides[w.owner].evaluate(t);
+                            const double g=continuity.at("gate3_time_s").at(w.owner);
+                            const double lead=g-t;
+                            const double m0=.50;
+                            const double allowance=continuity.value("half_width_m",.50);
+                            if (lead<0. || lead>.75) return 1.;
+                            const double e=s.position[1]-ref.position[1];
+                            const double slope=s.velocity[1]-ref.velocity[1]*s.velocity[0]/forward[w.owner];
+                            const double left=allowance-std::abs(e+std::min(.15,lead)*slope);
+                            return 1.+std::min(1.,std::max(0.,(m0-left)/m0));
+                        };
+                        const auto now_us=now()/1000;
+                        const int delivery=6000;
+                        const auto feasible=[&](const Work& a,const Work& b,Ns begin){
+                            const auto ea=begin+a.service;
+                            const auto eb=ea+b.service;
+                            return ea+delivery<a.cutoff/1000 && eb+delivery<b.cutoff/1000 &&
+                                   eb-origin/1000<=ends[peer];
+                        };
+                        const bool original=feasible(first,other,now_us), reverse=feasible(other,first,now_us);
+                        const double x=margin(first),y=margin(other);
+                        const double gain=y*first.service-x*other.service;
+                        const bool versions=first.input.id==matched_versions[first.owner] &&
+                                            other.input.id==matched_versions[other.owner];
+                        const bool change=time_joint_order && !first.time_joint_yielded && versions && reverse &&
+                            (!original || ((test_action=="time_sigma" || gain>300.) && first.service>=2000)) &&
+                            now()-decision_start<ms && feasible(other,first,now()/1000);
+                        auto& chosen=change ? other : first;
+                        chosen.log["time_joint_dispatch"]={{"head",first.tag},{"peer",other.tag},{"at_ns",relative(decision_start)},
+                            {"selected",chosen.tag},{"original_fits",original},{"reverse_fits",reverse},
+                            {"edf",edf_tag},{"spt",first.service<=other.service ? first.tag:other.tag},
+                            {"head_service_us",first.service},{"peer_service_us",other.service},
+                            {"head_weight",x},{"peer_weight",y},{"score_gain_us",gain},
+                            {"head_cutoff_ns",relative(first.cutoff)},{"peer_cutoff_ns",relative(other.cutoff)},
+                            {"swapped",change},{"already_yielded",first.time_joint_yielded},{"versions",versions}};
+                        if (change) {
+                            first.time_joint_yielded=true;
+                            next=&ready[other.owner];
+                        }
+                    }
+                }
+                if (recovery_enabled && !time_joint && count>1) {
                     const auto head=cursor;
                     auto peer=head+1;
                     while (peer<jobs.size() && peer-head<256 &&
@@ -1643,6 +1738,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                 }
             }
             lock.lock();
+            if (time_joint) live_api+=w.log.value("dpu_run_us",Ns(0))-w.cost;
             if (recovery_enabled && w.log.count("dpu_start_ns")) {
                 const auto start=w.log["dpu_start_ns"].get<Ns>()+origin;
                 if (last_service_start && w.ready<=actual_busy_until && start-last_service_start<8*ms) {

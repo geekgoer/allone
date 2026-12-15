@@ -178,12 +178,12 @@ def read_rows(folder):
     return read(folder/'gate3_freeze.json')['rows']
 
 
-def freeze(folder,rows,stage,step,**details):
+def freeze(folder,rows,stage,step,profile_path=None,**details):
     path=folder/'gate3_freeze.json'
     if path.exists():
         return
     prepare(folder,len(rows[0]['case']['vehicles']))
-    copyfile(OLD/'profile/profile.json',folder/'profile/profile.json')
+    copyfile(profile_path or OLD/'profile/profile.json',folder/'profile/profile.json')
     profile=read(folder/'profile/profile.json')
     for r in rows:
         checked=check_calendar(r['jobs'],profile,BUDGET_US)

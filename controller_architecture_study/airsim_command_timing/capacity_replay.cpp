@@ -31,6 +31,7 @@ int main(int argc, char** argv) {
         jobs_file >> plan;
         psdpu::LocalDpu engine("");
         const auto& jobs = plan.at("jobs");
+        const bool record_output=plan.value("record_output",false);
         for (auto i=0; i<100; ++i) {
             const auto& job = jobs.at(i % jobs.size());
             engine.infer(job.at("model"), vectors.at(job.at("input")));
@@ -40,20 +41,27 @@ int main(int argc, char** argv) {
             long id,begin,end,api_start,api_end;
             decltype(engine.infer(1,vectors.at(0))) response;
             bool expired;
+            int model=0;
         };
         std::vector<Record> buffer;
         if (buffered) buffer.reserve(jobs.size());
-        const auto print=[](const Record& x) {
+        const auto print=[record_output](const Record& x) {
             if (x.expired) {
                 std::cout << Json{{"id",x.id},{"begin_us",x.begin},{"end_us",x.begin},{"outcome","expired_before_service"}}.dump() << '\n';
                 return;
             }
             const auto& raw=x.response;
-            std::cout << Json{{"id",x.id},{"begin_us",x.begin},{"end_us",x.end},
+            Json row={{"id",x.id},{"begin_us",x.begin},{"end_us",x.end},
                 {"api_end_us",x.api_end},{"api_start_us",x.api_start},
                 {"native_api_start_us",raw.run_start_us},{"native_api_end_us",raw.run_end_us},
                 {"service_us",raw.end_us-raw.start_us},{"prep_us",raw.prep_end_us-raw.start_us},{"status",raw.status},
-                {"outcome",raw.status ? "input_or_inference_rejected" : "completed"}}.dump() << '\n';
+                {"outcome",raw.status ? "input_or_inference_rejected" : "completed"}};
+            if (record_output) {
+                row["model"]=x.model;
+                row["output"]=raw.output;
+                row["runner_switch"]=raw.switched;
+            }
+            std::cout << row.dump() << '\n';
         };
         const auto start = Clock::now()+Us(20000);
         const auto time = [&] { return std::chrono::duration_cast<Us>(Clock::now()-start).count(); };
@@ -86,12 +94,13 @@ int main(int argc, char** argv) {
                 if (buffered) buffer.push_back(row); else print(row);
                 continue;
             }
-            const auto raw = engine.infer(job.at("model"),vectors.at(job.at("input")));
+            const int model=job.at("model");
+            const auto raw = engine.infer(model,vectors.at(job.at("input")));
             const auto end = time();
             const auto run = raw.run_end_us-raw.run_start_us;
             const auto post = raw.end_us-raw.run_end_us;
             const auto api_end = raw.run_end_us ? std::min(end, end-static_cast<long>(post)) : end;
-            const Record row{job.at("id"),begin,end,api_end-static_cast<long>(run),api_end,raw,false};
+            const Record row{job.at("id"),begin,end,api_end-static_cast<long>(run),api_end,raw,false,model};
             if (buffered) buffer.push_back(row); else print(row);
         }
         for (const auto& row:buffer) print(row);

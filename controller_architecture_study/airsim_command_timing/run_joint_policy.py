@@ -71,19 +71,31 @@ def score(folder):
     if cfg['case'].get('isolated_trial'):
         renamed=set()
         for row in rows:
+            model=row.get('time_joint_model')
+            if model and model['direct']:
+                r=row['tag']; trace=row['admission_transfer']
+                if (not trace['installed'] or r in renamed or (r in expected)!=model['was_enabled'] or
+                        model['before']!=planned[r-1]['model'] or model['after'] not in cfg['joint18']['allowed_models'] or
+                        model['committed_ns']+1_000_000>=row['release_ns']):
+                    raise ValueError('invalid direct model or activation edit')
+                expected[r]=model['after']
+                edits.append(r)
+                renamed.add(r)
             if 'transfer_from' not in row:
                 continue
             d,r=row['transfer_from'],row['tag']
             left,right=planned[d-1],planned[r-1]
             trace=row['admission_transfer']
             end=min(rows[d-1]['release_ns'],row['release_ns'])
-            if (not trace['installed'] or d in renamed or r in renamed or d not in expected or r in expected
+            if (not trace['installed'] or d in renamed or r in renamed or d not in expected or
+                    (r in expected)!=bool(model and model['was_enabled'])
                     or rows[d-1].get('transfer_to')!=r or rows[d-1]['status']!='recovery_transferred'
-                    or left['recovery_role']!='extra' or right['recovery_role']!='extra'
-                    or left['vehicle']==right['vehicle'] or left['model']!=right['model']
+                    or left['recovery_role']!='extra' or (r not in expected and right['recovery_role']!='extra')
+                    or left['vehicle']==right['vehicle'] or (not model and left['model']!=right['model'])
                     or trace['lock_acquired_ns']+trace['lock_us']*1000+1_000_000>=end):
                 raise ValueError('invalid pre-release transfer')
-            expected[r]=expected.pop(d)
+            before=expected.pop(d)
+            expected[r]=model['after'] if model else before
             edits.append(r)
             renamed.update((d,r))
     for j in rows:
