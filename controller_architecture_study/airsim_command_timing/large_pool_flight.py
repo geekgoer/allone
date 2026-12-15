@@ -80,7 +80,13 @@ def run_case(out,args,client,name,c,config,profile,adaptive=False,dispatch='sigm
     if c.get('fixed_order_calendar'):
         from .fleet24 import check_calendar
         policy.update(fixed_order_calendar=True,joint_dispatch='edf')
-        limits=check_calendar(jobs,profile,budget)
+        calendar_profile=profile
+        if c.get('recovery',{}).get('reserve_service_us'):
+            costs=dict(profile['costs'])
+            costs['16']=dict(costs['16'],service_us=c['recovery']['reserve_service_us']-80)
+            calendar_profile=dict(profile,costs=costs)
+        limits=check_calendar(jobs,calendar_profile,budget)
+    if 'recovery' in c:policy['recovery']=c['recovery']
     if 'rate_quota' in c:policy['rate_quota']=c['rate_quota']
     if 'rate_elastic' in c:policy['rate_elastic']=c['rate_elastic']
     if 'gate_risk' in c:policy['gate_risk']=c['gate_risk']

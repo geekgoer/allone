@@ -11,6 +11,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         Sample input{};
         f::Control output{};
         Ns release=0, ready=0, cutoff=0;
+        Ns previous_adopted=0, successor=0;
         std::uint64_t tag=0;
         int model=0, cost=0, service=0, service_cap=6000;
         double weight=1.;
@@ -19,6 +20,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         int dispatch_count=0;
         bool computed=false, optional=false, active=true;
         bool retired=false, dispatched=false;
+        bool recovery_extra=false, recovery_withdrawn=false;
         Ns proposal_sample=0, proposal_latest=0, proposal_adopted=0, proposed_at=0;
         std::uint64_t proposal_version=0;
         std::size_t owner=0;
@@ -34,6 +36,14 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     const bool calendar=settings.value("fixed_order_calendar",false);
     const bool risk=settings.count("gate_risk")!=0;
     const auto risk_spec=settings.value("gate_risk",Json::object());
+    const auto continuity=settings.value("recovery",Json::object());
+    const auto recovery_mode=continuity.value("mode",std::string());
+    const bool recovery_enabled=!recovery_mode.empty();
+    const bool recovery_rank=recovery_mode=="slack";
+    const bool recovery_admit=continuity.value("admission",false);
+    const bool recovery_exchange=continuity.value("exchange",false);
+    const int recovery_service=continuity.value("reserve_service_us",0);
+    const auto test_action=continuity.value("test_action",std::string());
     require(!risk || calendar,"gate risk requires the fixed-order calendar");
     require(!calendar || six_models,"fixed-order calendar requires the six-model configuration");
     const bool rotate=settings.count("rate_quota")!=0;
@@ -68,6 +78,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     require(local_window_us>0 && local_window_us<55000,"invalid local service window");
     const auto policy=settings.value("ready_policy",std::string("edf"));
     const bool joint=policy=="joint18_v1";
+    const Ns delivery_ns=(joint ? 6 : 5)*ms;
     const bool dispatch_audit=restricted || settings.count("joint_dispatch")!=0;
     const auto dispatch_mode=settings.value("joint_dispatch",std::string(restricted && !joint ? "edf" : "sigma"));
     require(!dispatch_audit || (joint && dispatch_mode=="sigma") || ((joint || restricted) && dispatch_mode=="edf"),
@@ -111,6 +122,9 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                          : horizon==24000*ms),"invalid pipeline route");
     std::vector<std::string> names;
     for (std::size_t i=0;i<layouts.size();++i) names.push_back("Drone"+std::to_string(i+1));
+    require(!recovery_enabled || (restricted && calendar && !joint && !risk &&
+                 (!recovery_service || (recovery_service>=2129 && recovery_service<=3000)) &&
+                 (test_action.empty() || names.size()==3)),"invalid recovery experiment settings");
     std::vector<double> forward(names.size(),1.6),start_x(names.size()),finish_x(names.size());
     if (speed_study) for (std::size_t i=0;i<layouts.size();++i) {
         const auto guide=f::Trajectory::from_layout(layouts.at(i));
@@ -151,6 +165,11 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         w.cost=costs.at(std::to_string(w.model)).at("api_us");
         w.service=(joint || patch) ? pools[0].at(w.model-1).service :
             restricted ? costs.at(std::to_string(w.model)).at("service_us").get<int>()+80 : w.cost;
+        if (recovery_enabled) {
+            require(w.model==16,"recovery experiment requires model 16");
+            w.service=std::max(w.service,recovery_service);
+            w.recovery_extra=row.value("recovery_role",std::string())=="extra";
+        }
         w.optional=row.value("optional",false);
         w.owner=plane;
         if (elastic) {
@@ -166,7 +185,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                     w.optional==(w.rate_candidate || role=="outside"),"invalid elastic slot role");
             rate_used+=w.rate_core;
         }
-        require(joint || patch || risk || !w.optional,"optional releases require adaptation");
+        require(joint || patch || risk || recovery_enabled || !w.optional,"optional releases require adaptation");
         w.active=!w.optional;
         w.release=origin+row.at("release_ms").get<Ns>()*ms;
         w.tag=i+1;
@@ -180,6 +199,17 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         w.log["stable_job_id"]=w.tag;
         w.log["release_ns"]=relative(w.release);
         w.log["worker"]=plane;
+    }
+    if (recovery_enabled) for (const auto& lane:per_plane) {
+        Ns successor=0;
+        for (auto k=lane.rbegin();k!=lane.rend();++k) {
+            auto& w=jobs[*k];
+            w.successor=successor;
+            if (w.recovery_extra)
+                require(table[*k].at("period_ms")==90 && successor>w.release &&
+                    successor-w.release<=90*ms,"invalid recovery midpoint or successor");
+            if (w.active && !w.recovery_extra) successor=w.release;
+        }
     }
     if (joint || patch || restricted) {
         // Jobs can occupy the device only between release and cutoff. Bound
@@ -256,7 +286,10 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     std::size_t completed=0;
     std::size_t cursor=0;
     CalendarTime busy_until=0;
+    Ns actual_busy_until=0, last_service_start=0;
+    int busy_service_us=0;
     std::vector<std::uint64_t> matched_versions(names.size());
+    std::vector<Ns> waiting_for_recovery(names.size());
     std::vector<std::array<bool,4>> gate_used(names.size());
     unsigned gust_used=0;
     struct RateGroup {
@@ -751,9 +784,12 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             job.log["receipt_ns"]=relative(now());
             job.log["status"]=clock.latest(s.adopted)<=job.cutoff ? "adopted" : "adopted_late";
             version=s.id; held=s.adopted; unconfirmed=0;
-            if (elastic || risk) {
+            if (elastic || risk || recovery_enabled) {
                 std::lock_guard<std::mutex> lock(mutex);
                 matched_versions[plane]=s.id;
+                if (waiting_for_recovery[plane] && job.release>=waiting_for_recovery[plane] &&
+                    !job.recovery_extra && job.log["status"]=="adopted")
+                    waiting_for_recovery[plane]=0;
             }
         };
         const auto describe=[&](const Sample& s) {
@@ -886,8 +922,62 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                         jobs[i].log["rate_selection"]="state_missing_or_stale";
                 }
             }
+            if (recovery_enabled && recovery_admit && w.active && w.recovery_extra) {
+                until(w.release-12*ms);
+                std::lock_guard<std::mutex> lock(mutex);
+                const auto started=now();
+                const auto from=cursor;
+                const recovery_slack::Request current{0,w.service,held ? clock.earliest(held)/1000 : 0,
+                                                       w.successor/1000,unsigned(w.tag),true};
+                const bool confirmed=held && !unconfirmed && version==matched_versions[plane];
+                const bool fixture=test_action=="withdraw" && plane==0 && !waiting_for_recovery[plane] &&
+                                   relative(w.release)/ms==continuity.value("test_release_ms",-1);
+                const auto begin=std::max(busy_until,relative(started)/1000);
+                const int observed=std::max(w.service,busy_service_us);
+                // A conservative early look for work that cannot finish in the next 180 ms.
+                bool pressure=false;
+                auto estimate=begin;
+                const auto last=std::min(jobs.size(),from+256);
+                for (auto i=from;i<last && jobs[i].release<=w.release+180*ms;++i) {
+                    if (!jobs[i].active || jobs[i].dispatched || jobs[i].retired) continue;
+                    const auto q=slot(i,observed);
+                    estimate=std::max(estimate,q.ready)+q.service;
+                    if (estimate>=q.due && !jobs[i].recovery_extra) {pressure=true;break;}
+                }
+                const auto still_valid=[&](Ns t) {
+                    return !aborted && confirmed && version==matched_versions[plane] &&
+                           t+ms<w.release && t<started+ms && from<=index && index-from<256 &&
+                           !w.ready && !w.dispatched && !w.retired &&
+                           recovery_slack::can_withdraw(current,confirmed,waiting_for_recovery[plane]!=0);
+                };
+                if (pressure || fixture) {
+                    const char* status="protected_or_stale";
+                    unsigned checked=0;
+                    if (still_valid(started)) {
+                        const auto result=fleet24::check(ends,from,index,begin,[&](std::size_t i){
+                            if (i-from==256) return fleet24::Slot{0,0,1};
+                            const auto& candidate=jobs[i];
+                            return slot(i,i!=index && candidate.active && !candidate.dispatched && !candidate.retired
+                                                 ? candidate.service : 0);
+                        },rebuild);
+                        checked=unsigned(rebuild.size());
+                        status=!result.fits ? "calendar_rejected" : "expired";
+                        if (result.fits && still_valid(now())) {
+                            std::copy(rebuild.begin(),rebuild.end(),ends.begin()+from);
+                            w.active=false; w.recovery_withdrawn=true; required-=w.cost;
+                            waiting_for_recovery[plane]=w.successor;
+                            status="withdrawn";
+                        }
+                    }
+                    w.log["recovery_admission"]={{"status",status},{"fixture",fixture},{"at_ns",relative(started)},
+                        {"cost_after_us",required},{"successor_ms",relative(w.successor)/ms},{"from",from+1},
+                        {"held_early_ns",held?relative(clock.earliest(held)):0},{"version",version},{"begin_us",begin},
+                        {"slack_us",recovery_slack::slack(current)},{"checked",checked},{"observed_us",observed},
+                        {"duration_us",(now()-started)/1000}};
+                }
+            }
             if (!w.active) {
-                w.log["status"]="unused_opportunity";
+                w.log["status"]=w.recovery_withdrawn ? "recovery_withdrawn" : "unused_opportunity";
                 {std::lock_guard<std::mutex> lock(mutex); w.retired=true; ++completed;}
                 cv.notify_all();
                 continue;
@@ -897,10 +987,19 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                 until(w.release);
                 w.log["input_begin_ns"]=relative(now());
                 unsigned reads=0;
+                unsigned failures[4]={0,0,0,0};
+                std::uint64_t returned=0;
                 const Ns input_limit=w.release+24*ms;
                 while (now()<input_limit) {
                     ++reads;
-                    if (read_sample(link,names[plane],version,w.input,unconfirmed)) {
+                    SampleRead diagnostic{};
+                    const bool got=read_sample(link,names[plane],version,w.input,unconfirmed,nullptr,
+                                               recovery_enabled ? &diagnostic : nullptr);
+                    if (recovery_enabled) {
+                        ++failures[diagnostic.result];
+                        if (diagnostic.result>=SampleRead::other) returned=diagnostic.returned;
+                    }
+                    if (got) {
                         if (unconfirmed && w.input.id==unconfirmed)
                             record_receipt(jobs[previous],w.input);
                         if (clock.earliest(w.input.stamp)>=w.release && clock.latest(w.input.stamp)<=now()) {
@@ -919,7 +1018,11 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                 w.log["input_end_ns"]=relative(now());
                 if (!w.ready || w.ready>=input_limit) {
                     w.log["status"]="missing_or_late_sample";
+                    if (recovery_enabled) w.log["recovery_sample"]={{"empty",failures[0]},{"timeout",failures[1]},
+                        {"other_version",failures[2]},{"matching",failures[3]},{"last_returned",returned},
+                        {"expected",version},{"pending",unconfirmed},{"held_early_ns",held?relative(clock.earliest(held)):0}};
                 } else {
+                    w.previous_adopted=held ? clock.earliest(held) : 0;
                     w.cutoff=std::min(w.release+55*ms,clock.earliest(w.input.stamp)+freshness);
                     if (held) w.cutoff=std::min(w.cutoff,clock.earliest(held)+250*ms);
                     w.log["cutoff_ns"]=relative(w.cutoff);
@@ -1189,7 +1292,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                                            : std::tie(w->ready,w->tag)<std::tie((*next)->ready,(*next)->tag))) next=&w;
             }
             if (calendar) {
-                while (cursor<jobs.size() && (jobs[cursor].retired || (risk && jobs[cursor].dispatched))) ++cursor;
+                while (cursor<jobs.size() && (jobs[cursor].retired || ((risk || recovery_enabled) && jobs[cursor].dispatched))) ++cursor;
                 next=nullptr;
                 if (cursor<jobs.size()) for (auto& w:ready) if (w==&jobs[cursor]) next=&w;
             }
@@ -1208,8 +1311,50 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                     full.push_back({int(owner),job.service,job.cutoff/1000,job.ready/1000,job.weight});
                 }
                 count=int(full.size());
-                edf_tag=(*next)->tag;
+                const auto earliest=std::min_element(full.begin(),full.end(),[&](const auto& a,const auto& b){
+                    const auto& x=*ready[a.owner];
+                    const auto& y=*ready[b.owner];
+                    return std::tie(x.cutoff,x.ready,x.tag)<std::tie(y.cutoff,y.ready,y.tag);
+                });
+                edf_tag=recovery_enabled ? ready[earliest->owner]->tag : (*next)->tag;
                 decision_start=now();
+                if (recovery_enabled && count>1) {
+                    const auto head=cursor;
+                    auto peer=head+1;
+                    while (peer<jobs.size() && peer-head<256 &&
+                           (!jobs[peer].active || jobs[peer].retired || jobs[peer].dispatched)) ++peer;
+                    auto& first=jobs[head];
+                    if (peer<jobs.size() && peer-head<256) {
+                        auto& alternate=jobs[peer];
+                        if (ready[alternate.owner]==&alternate) {
+                            const auto request=[](const Work& x) {
+                                return recovery_slack::Request{x.cutoff/1000,x.service,x.previous_adopted/1000,
+                                                               x.successor/1000,unsigned(x.tag),x.recovery_extra};
+                            };
+                            const auto a=request(first), b=request(alternate);
+                            const auto started=now();
+                            const auto finish=relative(started)/1000+a.service+b.service;
+                            const bool joint_fit=recovery_slack::exchange(started/1000,a,b,delivery_ns/1000,
+                                                                          recovery_rank,test_action=="swap");
+                            const bool versions=first.input.id==matched_versions[first.owner] &&
+                                                alternate.input.id==matched_versions[alternate.owner];
+                            const bool suffix=finish<=ends[peer];
+                            const bool commit=recovery_exchange && joint_fit && versions && suffix &&
+                                now()-decision_start<ms && recovery_slack::fits(now()/1000+a.service,b,delivery_ns/1000)==false &&
+                                recovery_slack::fits(now()/1000+b.service,a,delivery_ns/1000);
+                            const bool fixture=recovery_exchange && test_action=="swap" && joint_fit && versions && suffix &&
+                                now()-decision_start<ms && recovery_slack::fits(now()/1000+b.service,a,delivery_ns/1000);
+                            if (commit || fixture) next=&ready[alternate.owner];
+                            first.log["recovery_choice"]={{"status",commit || fixture ? "swapped" : "retained"},
+                                {"fixture",fixture},{"own",first.tag},{"peer",alternate.tag},{"edf",edf_tag},
+                                {"a_slack_us",recovery_slack::slack(a)},{"b_slack_us",recovery_slack::slack(b)},
+                                {"base_rank_peer",recovery_slack::prefer(b,a,false)},
+                                {"slack_rank_peer",recovery_slack::prefer(b,a,true)},{"eligible",joint_fit},
+                                {"suffix_safe",suffix},{"versions_match",versions},{"at_ns",relative(started)},
+                                {"duration_us",(now()-decision_start)/1000}};
+                        }
+                    }
+                }
                 if (joint && !calendar && dispatch_mode=="sigma" && count>1)
                     next=&ready[joint_policy::dispatch_bounded(full,decision_start/1000)];
                 if (risk_order && count>1) {
@@ -1266,7 +1411,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             *next=nullptr;
             if (calendar) {
                 if (&w==&jobs[cursor]) ++cursor;
-                if (risk) w.dispatched=true;
+                if (risk || recovery_enabled) w.dispatched=true;
                 busy_until=relative(now())/1000+w.service;
             }
             lock.unlock();
@@ -1284,7 +1429,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                         w.dispatch_jobs.push_back({tags[i],cutoffs[i],readiness[i],group[i]});
                 }
             }
-            if (now()+(joint ? 6 : 5)*ms+w.service*1000>=w.cutoff || spent+w.cost>budget)
+            if (now()+delivery_ns+w.service*1000>=w.cutoff || spent+w.cost>budget)
                 w.log["status"]=spent+w.cost>budget ? "dpu_budget_exhausted" : "late_before_dpu";
             else {
                 w.log["dpu_start_ns"]=relative(now());
@@ -1308,6 +1453,15 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                 }
             }
             lock.lock();
+            if (recovery_enabled && w.log.count("dpu_start_ns")) {
+                const auto start=w.log["dpu_start_ns"].get<Ns>()+origin;
+                if (last_service_start && w.ready<=actual_busy_until && start-last_service_start<8*ms) {
+                    const int step=int((start-last_service_start)/1000);
+                    busy_service_us=busy_service_us ? (7*busy_service_us+step)/8 : step;
+                }
+                last_service_start=start;
+                actual_busy_until=w.log["dpu_done_ns"].get<Ns>()+origin;
+            }
             if (joint || patch) required+=std::max<Ns>(0,w.log.value("dpu_run_us",Ns(0))-w.cost);
             w.computed=true;
             cv.notify_all();

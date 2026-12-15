@@ -81,8 +81,14 @@ struct Sample {
     f::Quat quaternion;
 };
 
+struct SampleRead {
+    enum Result {empty,timeout,other,matching};
+    Result result=empty;
+    std::uint64_t returned=0;
+};
+
 bool read_sample(rpc::client& rpc, const std::string& vehicle, std::uint64_t expected, Sample& sample,
-                 std::uint64_t alternate=0, Json* observation=nullptr) {
+                 std::uint64_t alternate=0, Json* observation=nullptr, SampleRead* diagnostic=nullptr) {
     const Ns started=now();
     auto log=[&](const char* status) {
         if (observation) {
@@ -96,11 +102,13 @@ bool read_sample(rpc::client& rpc, const std::string& vehicle, std::uint64_t exp
     try {
         packet=Json::parse(rpc.call("falconFeatureRead",vehicle).as<std::string>());
     } catch (const rpc::timeout&) {
+        if (diagnostic) diagnostic->result=SampleRead::timeout;
         log("rpc_timeout");
         return false; // Caller records an expired sample or missing adoption.
     }
     if (packet.is_null()) { log("empty"); return false; }
     const auto seen=packet.at("applied_id").get<std::uint64_t>();
+    if (diagnostic) {diagnostic->returned=seen; diagnostic->result=SampleRead::other;}
     if (observation) {
         (*observation)["returned"]=seen;
         (*observation)["sample_server_ns"]=packet.at("sample_ns");
@@ -123,6 +131,7 @@ bool read_sample(rpc::client& rpc, const std::string& vehicle, std::uint64_t exp
     }
     for (std::size_t i=0;i<4;++i) sample.quaternion[i]=packet.at("quaternion").at(i).get<double>();
     log("matching_version");
+    if (diagnostic) diagnostic->result=SampleRead::matching;
     return true;
 }
 
@@ -131,6 +140,7 @@ bool read_sample(rpc::client& rpc, const std::string& vehicle, std::uint64_t exp
 #endif
 #ifdef FALCON_RESOURCE_PIPELINE
 #include "fleet24_calendar.hpp"
+#include "recovery_slack.hpp"
 #include "resource_pipeline.hpp"
 #endif
 

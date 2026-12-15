@@ -200,7 +200,7 @@ def campaign(out,args,client,profile):
         raise ValueError('frozen timing profile changed')
     for k,row in enumerate(frozen['rows'],1):
         fly_row(out,args,client,profile,row)
-        if k==18 and frozen.get('block_reallocation') and frozen['stage']=='formal' and frozen['strategy'] in ('halves','quota','save_static'):
+        if k==18 and frozen.get('block_reallocation') and frozen['stage']=='formal' and frozen.get('strategy') in ('halves','quota','save_static'):
             from .block_reallocation import actual_tables_differ
             if not actual_tables_differ(out,frozen['rows'][:18]):
                 write_json(out/'formal_positional_stop.json',dict(after=18,reason='no different adopted midpoint allocation'))

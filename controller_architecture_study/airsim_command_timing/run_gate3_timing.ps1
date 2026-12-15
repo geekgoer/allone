@@ -2,6 +2,7 @@ param([Parameter(Mandatory=$true)][string]$Output,
       [ValidateSet('technical','development','replication','preflight','formal','extension')][string[]]$Stage=@('technical','development'),
       [switch]$ContinueCampaign,
       [switch]$BlockReallocation,
+      [switch]$RecoverySlack,
       [switch]$Handoff)
 $ErrorActionPreference='Stop'
 Set-Location -LiteralPath (Join-Path $PSScriptRoot '../..')
@@ -52,7 +53,7 @@ try {
     if(!(Test-Path -LiteralPath "$rt/board_binary.txt")){
         $hostDir=(Get-Content -LiteralPath "$rt/build_host_path.txt" -Raw).Trim()
         if($hostDir -notmatch '^/tmp/tcs_joint18_resources_[A-Za-z0-9]+$'){throw 'Unexpected Vitis build directory'}
-        $prefix=if($BlockReallocation){'block'}else{'gate3'}
+        $prefix=if($RecoverySlack){'slack'}elseif($BlockReallocation){'block'}else{'gate3'}
         $boardDir=(ssh @hop "ssh -o BatchMode=yes axu3egb 'mktemp -d /home/root/route_b_sched_${prefix}_XXXXXX'").Trim()
         if($LASTEXITCODE -or $boardDir -notmatch "^/home/root/route_b_sched_${prefix}_[A-Za-z0-9]+$"){throw 'Unexpected board path'}
         ssh @hop "cd $hostDir/build_resources && sha256sum -c SHA256SUMS.txt && scp -p -o BatchMode=yes ps_central_admission axu3egb:$boardDir/"
@@ -71,7 +72,7 @@ try {
             Copy-Item -LiteralPath "$rt/board_binary.txt" -Destination "$folder/runtime"
         }
         & (Join-Path $PSScriptRoot 'run_large_pool.ps1') -Output $folder -Stage six-gate-risk
-        if($phase -eq 'technical' -and !$BlockReallocation){
+        if($phase -eq 'technical' -and !$BlockReallocation -and !$RecoverySlack){
             & $python -m controller_architecture_study.airsim_command_timing.gate3_timing verify-technical $out
             if($LASTEXITCODE){throw 'Do not proceed before technical acceptance'}
         }

@@ -54,6 +54,19 @@ def score(folder):
     if len(rows) != len(planned):
         raise ValueError('incomplete reservation log')
     expected = {i: j['model'] for i,j in enumerate(planned,1) if not j.get('optional')}
+    demand=len(expected)
+    withdrawn=[]
+    if 'recovery' in cfg['joint18']:
+        for j,p in zip(rows,planned):
+            if j['status']!='recovery_withdrawn':
+                continue
+            a=j.get('recovery_admission',{})
+            if (j['tag'] not in expected or p.get('recovery_role')!='extra' or a.get('status')!='withdrawn'
+                    or a['at_ns']+1_000_000>=j['release_ns'] or a['slack_us']<=0
+                    or 'dpu_start_ns' in j or 'command_send_ns' in j):
+                raise ValueError('invalid recovery withdrawal')
+            expected.pop(j['tag'])
+            withdrawn.append(j['tag'])
     edits, orders, decisions = [], [], []
     for j in rows:
         d = j.get('joint_decision')
@@ -143,7 +156,7 @@ def score(folder):
         if (row['tag'],row['vehicle'],row['release_ms'])!=(tag,job['vehicle'],job['release_ms']):
             raise ValueError('reservation identity mismatch')
         if tag not in expected:
-            if row['status']!='unused_opportunity' or 'dpu_start_ns' in row:
+            if row['status'] not in ('unused_opportunity','recovery_withdrawn') or 'dpu_start_ns' in row:
                 raise ValueError('unplanned dispatch')
             continue
         if row['model']!=expected[tag] or row.get('inferred_model',row['model'])!=expected[tag]:
@@ -167,6 +180,7 @@ def score(folder):
             intervals.append(dict(tags=tags,adoption_gaps_ms=[(adopted[b]-adopted[a])/1e6
                                   if a in adopted and b in adopted else None for a,b in zip(tags,tags[1:])]))
     return dict(clock_consistent=raw['clock_consistent'],planned=len(expected),on_time=len(adopted),
+                offered=demand,recovery_withdrawn=len(withdrawn),
                 edited=len(edits),edited_on_time=sum(tag in adopted for tag in edits),models=dict(used),
                 decisions=dict(Counter(d['status'] for d in decisions)),
                 added_updates=sum(planned[tag-1].get('optional',False) or
