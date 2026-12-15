@@ -91,7 +91,8 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     std::array<joint_policy::Pool,6> pools{};
     std::vector<f::Trajectory> guides;
     double price=0.;
-    if (joint || patch || risk) {
+    const bool reassign=continuity.count("reassign")!=0;
+    if (joint || patch || risk || reassign) {
         for (const auto& layout:cfg.at("layouts")) guides.push_back(f::Trajectory::from_layout(layout));
     }
     if (joint || patch) {
@@ -145,9 +146,19 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         require(main_rpc.call("falconFeatureInitialize",names[i],layouts[i].dump(),
             std::uint64_t(clock.server_cutoff(origin)),0.).as<bool>(),"pipeline initialization failed");
     const auto trial_id=cfg.value("trial_id",std::string());
+    const auto wire_base=cfg.value("trial_command_base",std::uint64_t(0));
+    require(!wire_base || (!trial_id.empty() && !(wire_base&8191) && table.size()<8192 &&
+                           wire_base<((std::uint64_t(1)<<53)-8191)),"invalid trial command namespace");
+    const auto wire=[&](std::uint64_t v){return v ? wire_base+v : v;};
     if (cfg.value("report_origin",false))
         std::cout<<Json{{"route_origin_ns",clock.server_cutoff(origin)},{"trial_id",trial_id}}.dump()<<std::endl;
     const auto relative=[&](Ns t){return t-origin;};
+    const auto read_owned=[&](rpc::client& link,const std::string& name,std::uint64_t version,Sample& sample,
+                              std::uint64_t alternate=0,SampleRead* diagnostic=nullptr){
+        if (!read_sample(link,name,wire(version),sample,wire(alternate),nullptr,diagnostic)) return false;
+        if (sample.id) sample.id-=wire_base;
+        return true;
+    };
     std::vector<Work> jobs(table.size());
     std::vector<std::vector<unsigned>> per_plane(names.size());
     std::vector<std::vector<unsigned>> neighbors(jobs.size());
@@ -197,6 +208,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         w.log=row;
         w.log["tag"]=w.tag;
         w.log["stable_job_id"]=w.tag;
+        if (wire_base) w.log["wire_id"]=wire(w.tag);
         w.log["release_ns"]=relative(w.release);
         w.log["worker"]=plane;
     }
@@ -290,6 +302,166 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     int busy_service_us=0;
     std::vector<std::uint64_t> matched_versions(names.size());
     std::vector<Ns> waiting_for_recovery(names.size());
+    bool aborted=false;
+    struct TransferState {Sample state{}; Ns visible=0, started=0;};
+    struct Transfer {
+        unsigned receiver;
+        Ns freeze;
+        std::vector<unsigned> members;
+        std::vector<TransferState> states;
+        bool decided=false;
+    };
+    std::vector<Transfer> transfers;
+    std::vector<std::vector<std::pair<unsigned,unsigned>>> transfer_events(jobs.size());
+    // Different aircraft read different entries after leaving the calendar
+    // lock. Give each entry its own byte so an adjacent edit cannot race it.
+    std::vector<std::uint8_t> transferred(jobs.size(),0);
+    if (reassign) {
+        require(recovery_enabled && !recovery_exchange,"reassignment uses the original device order");
+        for (const auto& option:continuity.at("reassign")) {
+            const unsigned r=option.at("receiver");
+            auto choices=option.at("donors").get<std::vector<unsigned>>();
+            require(r<jobs.size() && !jobs[r].active && jobs[r].recovery_extra &&
+                    !choices.empty() && choices.size()<=4,"invalid receiver midpoint");
+            const auto group=unsigned(transfers.size());
+            Transfer t{r,jobs[r].release-12*ms,{r},{}};
+            for (auto d:choices) {
+                require(d<jobs.size() && jobs[d].active && jobs[d].recovery_extra &&
+                        jobs[d].owner!=jobs[r].owner && jobs[d].model==jobs[r].model &&
+                        std::abs(jobs[d].release-jobs[r].release)<=36*ms,"invalid donor midpoint");
+                t.members.push_back(d);
+                t.freeze=std::min(t.freeze,jobs[d].release-12*ms);
+            }
+            t.states.resize(t.members.size());
+            for (unsigned m=0;m<t.members.size();++m) transfer_events[t.members[m]].push_back({group,m});
+            transfers.push_back(std::move(t));
+        }
+        for (auto& events:transfer_events) {
+            std::sort(events.begin(),events.end(),[&](auto a,auto b){
+                return transfers[a.first].freeze<transfers[b.first].freeze;
+            });
+        }
+    }
+    const auto resolve_transfer=[&](Transfer& t,Ns locked_at) {
+        t.decided=true;
+        const auto started=now();
+        const bool force=test_action=="transfer";
+        auto& target=jobs[t.receiver];
+        auto journal=Json::array();
+        int chosen=-1;
+        unsigned total_checked=0;
+        const double half_width=continuity.value("half_width_m",.4);
+        const double noise=continuity.value("noise_m",.015), floor=continuity.value("floor_m",.18);
+        const auto& gate_times=continuity.at("gate3_time_s");
+        struct Estimate {double m=0, e=0, slope=0, lead=0; bool valid=false;};
+        const auto infer=[&](unsigned m) -> Estimate {
+            const auto& s=t.states[m];
+            const auto& w=jobs[t.members[m]];
+            if (!s.visible || s.visible>started || s.state.id!=matched_versions[w.owner] ||
+                clock.latest(s.state.stamp)>s.visible || started-clock.earliest(s.state.stamp)>freshness ||
+                !s.state.adopted || s.state.velocity[0]<=.5) return {};
+            const double progress=std::max(0.,(s.state.position[0]-start_x[w.owner])/forward[w.owner]);
+            const auto& guide=guides[w.owner];
+            const auto at=guide.evaluate(progress);
+            const auto gate=guide.evaluate(gate_times.at(w.owner).get<double>());
+            const double remaining=(gate.position[0]-s.state.position[0])/s.state.velocity[0];
+            const double lead=remaining-double(w.release+55*ms-clock.earliest(s.state.stamp))/1e9;
+            const double h=std::max(0.,std::min(remaining,
+                double(w.successor+55*ms-clock.earliest(s.state.stamp))/1e9));
+            const double e=s.state.position[1]-at.position[1];
+            const double slope=s.state.velocity[1]-at.velocity[1]*s.state.velocity[0]/forward[w.owner];
+            return {half_width-std::abs(e+h*slope),e,slope,lead,true};
+        };
+        const auto note=[&](unsigned m,Estimate z) {
+            const auto& s=t.states[m];
+            return Json{{"tag",jobs[t.members[m]].tag},{"valid",z.valid},{"version",s.state.id},
+                {"observation_start_ns",s.started ? relative(s.started):0},
+                {"visible_ns",s.visible ? relative(s.visible):0},
+                {"stamp_earliest_ns",s.visible ? relative(clock.earliest(s.state.stamp)):0},
+                {"stamp_latest_ns",s.visible ? relative(clock.latest(s.state.stamp)):0},
+                {"adopted_earliest_ns",s.visible ? relative(clock.earliest(s.state.adopted)):0},
+                {"position",s.state.position},{"velocity",s.state.velocity},{"margin_m",z.m},
+                {"error_m",z.e},{"error_rate_mps",z.slope},{"lead_s",z.lead}};
+        };
+        const auto rz=infer(0);
+        for (unsigned m=1;m<t.members.size();++m) {
+            const auto d=t.members[m];
+            auto& donor=jobs[d];
+            const auto dz=infer(m);
+            auto log=note(m,dz);
+            const auto time=now();
+            const auto from=cursor;
+            const auto last=std::max(d,t.receiver);
+            const auto deadline=std::min(donor.release,target.release);
+            const auto can_commit=[&](Ns at){
+                return !aborted && at+ms<deadline && at<started+ms &&
+                    !target.active && donor.active && !transferred[d] && !transferred[t.receiver] &&
+                    !target.dispatched && !donor.dispatched && !target.retired && !donor.retired &&
+                    !waiting_for_recovery[donor.owner] && !waiting_for_recovery[target.owner] &&
+                    t.states[0].state.id==matched_versions[target.owner] &&
+                    t.states[m].state.id==matched_versions[donor.owner] &&
+                    at-clock.earliest(t.states[0].state.stamp)<=freshness &&
+                    at-clock.earliest(t.states[m].state.stamp)<=freshness;
+            };
+            const char* reason="no_matching_state";
+            if (rz.valid && dz.valid) {
+                const auto old=clock.earliest(t.states[m].state.adopted);
+                const auto prior=clock.earliest(t.states[0].state.adopted);
+                const Ns hold=old+250*ms-donor.successor-55*ms;
+                log["hold_margin_us"]=hold/1000;
+                reason="state_does_not_favor_exchange";
+                if (force || (rz.lead>0. && dz.m>=floor && rz.m<dz.m-noise &&
+                              rz.e*rz.slope>0. && dz.e*dz.slope<=0.)) {
+                    reason="hold_or_release_guard";
+                    if (hold>0 && target.release+55*ms<prior+250*ms &&
+                        from<=std::min(d,t.receiver) && last-from<256 && can_commit(time)) {
+                        const auto begin=std::max(busy_until,relative(time)/1000);
+                        const auto service=std::max(target.service,busy_service_us);
+                        const auto result=fleet24::check(ends,from,last,begin,[&](std::size_t i){
+                            if (i-from>=256) return fleet24::Slot{0,0,1};
+                            const auto& w=jobs[i];
+                            if (i==d || (i!=t.receiver && (!w.active || w.retired || w.dispatched)))
+                                return slot(i,0);
+                            auto q=slot(i,std::max(w.service,service));
+                            if (ready[w.owner]==&w) {
+                                q.ready=std::max(q.ready,relative(w.ready)/1000);
+                                q.due=std::min(q.due,relative(w.cutoff)/1000-6000);
+                            }
+                            return q;
+                        },rebuild);
+                        log["checked"]=rebuild.size();
+                        log["range_first_tag"]=from+1;
+                        log["range_end_tag"]=result.end;
+                        log["begin_us"]=begin;
+                        log["service_us"]=service;
+                        total_checked+=unsigned(rebuild.size());
+                        reason=result.fits ? "commit_expired" : "calendar_rejected";
+                        if (result.fits && can_commit(now()) && required+target.cost-donor.cost<=budget) {
+                            std::copy(rebuild.begin(),rebuild.end(),ends.begin()+from);
+                            required+=target.cost-donor.cost;
+                            donor.active=false; target.active=true;
+                            transferred[d]=transferred[t.receiver]=true;
+                            waiting_for_recovery[donor.owner]=donor.successor;
+                            donor.log["transfer_to"]=target.tag;
+                            donor.log["transfer_held_early_ns"]=relative(old);
+                            donor.log["transfer_successor_ms"]=relative(donor.successor)/ms;
+                            target.log["transfer_from"]=donor.tag;
+                            reason="installed";
+                            chosen=int(d);
+                        }
+                    }
+                }
+            }
+            log["reason"]=reason;
+            journal.push_back(std::move(log));
+            if (chosen>=0 || now()>=started+ms) break;
+        }
+        target.log["admission_transfer"]={{"receiver",note(0,rz)},{"donors",std::move(journal)},
+            {"fixture",force},{"freeze_ns",relative(t.freeze)},{"lock_acquired_ns",relative(started)},
+            {"lock_wait_us",(started-locked_at)/1000},{"lock_us",(now()-started)/1000},
+            {"total_us",(now()-t.freeze)/1000},{"clock_width_ns",clock.high-clock.low},
+            {"checked",total_checked},{"owners",t.members.size()},{"installed",chosen>=0}};
+    };
     std::vector<std::array<bool,4>> gate_used(names.size());
     unsigned gust_used=0;
     struct RateGroup {
@@ -314,7 +486,6 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         }
         if (rotate || jobs[i].rate_candidate) group.slots.push_back(i);
     }
-    bool aborted=false;
     struct RiskOption {
         unsigned first, mid, second;
         int gate;
@@ -809,6 +980,24 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         for (unsigned k=0;k<lane.size();++k) {
             const unsigned index=lane[k];
             auto& w=jobs[index];
+            for (const auto pair:transfer_events[index]) {
+                auto& group=transfers[pair.first];
+                const auto member=pair.second;
+                until(group.freeze-7*ms);
+                const auto began=now();
+                Sample sample{};
+                if (version && !unconfirmed && began<group.freeze &&
+                    read_owned(link,names[plane],version,sample)) {
+                    const auto visible=now();
+                    std::lock_guard<std::mutex> lock(mutex);
+                    if (!group.decided && visible<=group.freeze)
+                        group.states[member]={sample,visible,began};
+                }
+                until(group.freeze);
+                const auto lock_wait=now();
+                std::lock_guard<std::mutex> lock(mutex);
+                if (!group.decided) resolve_transfer(group,lock_wait);
+            }
             const bool probe=patch && names[plane]==gate_patch.at("vehicle").get<std::string>() &&
                              relative(w.release)/ms==gate_patch.at("probe_ms").get<Ns>();
             if (probe) w.log["gate_decision"]={{"status","missing_matched_receipt"}};
@@ -819,7 +1008,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                 Sample observation{};
                 bool observed=false;
                 if (version && !unconfirmed && now()<batch.freeze) try {
-                    observed=read_sample(link,names[plane],version,observation);
+                    observed=read_owned(link,names[plane],version,observation);
                 } catch (const std::exception&) {}
                 if (observed) {
                     std::lock_guard<std::mutex> lock(mutex);
@@ -922,7 +1111,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                         jobs[i].log["rate_selection"]="state_missing_or_stale";
                 }
             }
-            if (recovery_enabled && recovery_admit && w.active && w.recovery_extra) {
+            if (recovery_enabled && recovery_admit && w.active && w.recovery_extra && !transferred[index]) {
                 until(w.release-12*ms);
                 std::lock_guard<std::mutex> lock(mutex);
                 const auto started=now();
@@ -977,7 +1166,8 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                 }
             }
             if (!w.active) {
-                w.log["status"]=w.recovery_withdrawn ? "recovery_withdrawn" : "unused_opportunity";
+                w.log["status"]=w.recovery_withdrawn ? "recovery_withdrawn" :
+                                transferred[index] ? "recovery_transferred" : "unused_opportunity";
                 {std::lock_guard<std::mutex> lock(mutex); w.retired=true; ++completed;}
                 cv.notify_all();
                 continue;
@@ -993,7 +1183,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                 while (now()<input_limit) {
                     ++reads;
                     SampleRead diagnostic{};
-                    const bool got=read_sample(link,names[plane],version,w.input,unconfirmed,nullptr,
+                    const bool got=read_owned(link,names[plane],version,w.input,unconfirmed,
                                                recovery_enabled ? &diagnostic : nullptr);
                     if (recovery_enabled) {
                         ++failures[diagnostic.result];
@@ -1063,7 +1253,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                         w.log["command_send_ns"]=relative(now());
                         bool accepted=false, unknown=false;
                         try {
-                            accepted=link.call("falconFeatureCommand",names[plane],w.tag,w.input.id,
+                            accepted=link.call("falconFeatureCommand",names[plane],wire(w.tag),wire(w.input.id),
                                 std::uint64_t(clock.server_cutoff(w.cutoff)),float(u.roll_rate),
                                 float(u.pitch_rate),float(u.yaw_rate),float(u.throttle)).as<bool>();
                         } catch (const rpc::timeout&) { unknown=true; }
@@ -1078,7 +1268,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                             while (now()<limit) {
                                 ++polls;
                                 Sample s{};
-                                if (read_sample(link,names[plane],w.tag,s) && s.adopted) {
+                                if (read_owned(link,names[plane],w.tag,s) && s.adopted) {
                                     record_receipt(w,s);
                                     if (probe) {
                                         auto& mid=jobs[lane[k+1]];

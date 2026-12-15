@@ -68,6 +68,24 @@ def score(folder):
             expected.pop(j['tag'])
             withdrawn.append(j['tag'])
     edits, orders, decisions = [], [], []
+    if cfg['case'].get('isolated_trial'):
+        renamed=set()
+        for row in rows:
+            if 'transfer_from' not in row:
+                continue
+            d,r=row['transfer_from'],row['tag']
+            left,right=planned[d-1],planned[r-1]
+            trace=row['admission_transfer']
+            end=min(rows[d-1]['release_ns'],row['release_ns'])
+            if (not trace['installed'] or d in renamed or r in renamed or d not in expected or r in expected
+                    or rows[d-1].get('transfer_to')!=r or rows[d-1]['status']!='recovery_transferred'
+                    or left['recovery_role']!='extra' or right['recovery_role']!='extra'
+                    or left['vehicle']==right['vehicle'] or left['model']!=right['model']
+                    or trace['lock_acquired_ns']+trace['lock_us']*1000+1_000_000>=end):
+                raise ValueError('invalid pre-release transfer')
+            expected[r]=expected.pop(d)
+            edits.append(r)
+            renamed.update((d,r))
     for j in rows:
         d = j.get('joint_decision')
         if not d:
@@ -156,7 +174,7 @@ def score(folder):
         if (row['tag'],row['vehicle'],row['release_ms'])!=(tag,job['vehicle'],job['release_ms']):
             raise ValueError('reservation identity mismatch')
         if tag not in expected:
-            if row['status'] not in ('unused_opportunity','recovery_withdrawn') or 'dpu_start_ns' in row:
+            if row['status'] not in ('unused_opportunity','recovery_withdrawn','recovery_transferred') or 'dpu_start_ns' in row:
                 raise ValueError('unplanned dispatch')
             continue
         if row['model']!=expected[tag] or row.get('inferred_model',row['model'])!=expected[tag]:

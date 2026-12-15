@@ -103,6 +103,8 @@ def run_case(out,args,client,name,c,config,profile,adaptive=False,dispatch='sigm
             return dict(error='incomplete first attempt')
     else:
         offset=args.log.stat().st_size
+        isolated=c.get('isolated_trial',False)
+        args.isolated_trial=isolated
         try:
             fly(args,client,folder,c,jobs,budget,vehicles=tuple(c['vehicles']),
                 joint18=policy,mode='PIPE',wind=wind)
@@ -121,6 +123,11 @@ def run_case(out,args,client,name,c,config,profile,adaptive=False,dispatch='sigm
             write_json(folder/'contact.json',dict(events=contact_journal(args.log,offset)))
             with args.log.open('rb') as stream:
                 stream.seek(offset); (folder/'contact.log').write_bytes(stream.read())
+            if isolated:
+                from .admission_trial_identity import isolated_process
+                log=(folder/'board.log').read_text(encoding='utf-8',errors='replace') if (folder/'board.log').exists() else ''
+                pid=next((s.split('=',1)[1] for s in log.splitlines() if s.startswith('FALCON_BOARD_PID=')),'')
+                isolated_process(args,folder,pid,cleanup=True)
     s=flight_score(folder,c,profile['costs'])
     if (folder/'result.json').is_file():
         raw=read(folder/'result.json'); req=raw['requests']

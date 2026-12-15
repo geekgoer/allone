@@ -76,7 +76,7 @@ def segments(case,folder,raw,jobs,tally):
     contacts=read(folder/'contact.json')['events']
     by_owner=defaultdict(list)
     for j in jobs:
-        if j['status']!='unused_opportunity':
+        if j['status'] not in ('unused_opportunity','recovery_transferred'):
             by_owner[j['vehicle']].append(j)
     rows=[]
     gaps=[]
@@ -296,13 +296,14 @@ def audit(source,out):
                     all_swaps.append(dict(run=folder.name,arm=plan['arm'],tag=j['tag'],vehicle=j['vehicle'],prior=prior,
                         dispatch_us=j['dispatch_ns']/1000,prior_vehicle=jobs[prior-1]['vehicle'],
                         alternate_adopt_us=alte[1] if alte else None,prior_adopt_us=old[1] if old else None))
-            if single['withdrawals']:
+            if single['withdrawals'] or any('transfer_from' in j for j in jobs):
                 # Independent calendar for the final effective table with the same service reservation.
                 p=read(stage/'profile/profile.json')
                 reserve=case.get('recovery',{}).get('reserve_service_us')
                 if reserve:
                     p['costs']['16']['service_us']=reserve-80
-                effective=[dict(x,optional=x.get('optional') or j['status']=='recovery_withdrawn')
+                effective=[dict(x,optional=(x.get('optional') and 'transfer_from' not in j) or
+                                j['status'] in ('recovery_withdrawn','recovery_transferred'))
                            for x,j in zip(plan['jobs'],jobs)]
                 oracle=check_calendar(effective,p,read(folder/'config.json')['budget_us'])
                 if not oracle['feasible']:
@@ -314,7 +315,9 @@ def audit(source,out):
             api_starts=[x[0] for x in intervals]
             max180=max((sum(min(t+180000,b)-a for a,b in intervals[i:bisect_right(api_starts,t+180000)])
                         for i,t in enumerate(api_starts)),default=0.)
-            single.update(offered=sum(j['status']!='unused_opportunity' for j in jobs),
+            offered=(sum(not j.get('optional') for j in plan['jobs']) if case.get('isolated_trial')
+                     else sum(j['status']!='unused_opportunity' for j in jobs))
+            single.update(offered=offered,
                 mandatory=sum(j['kind']!='extra' and j['status']!='unused_opportunity' for j in jobs),
                 mandatory_on_time=sum(j['kind']!='extra' and j['status']=='adopted' for j in jobs),
                 request_status=Counter(j['status'] for j in jobs),
@@ -372,7 +375,8 @@ def audit(source,out):
 
 
 CONTRASTS=(('Aeq','Bq'),('Aeq','B1'),('Aeq','B2'),('Aeq','C6'),('Bq','B1'),
-           ('Bq','B2'),('Bq','C6'),('B1','B2'),('B1','C6'),('B2','C6'))
+           ('Bq','B2'),('Bq','C6'),('B1','B2'),('B1','C6'),('B2','C6'),
+           ('A','B'),('A','C'),('B','C'))
 
 
 def compare_runs(comparison):

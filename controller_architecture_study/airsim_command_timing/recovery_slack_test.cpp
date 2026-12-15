@@ -58,4 +58,31 @@ int main() {
     }
     std::cout<<admitted<<" admitted, "<<refused<<" rejected, independent calendar matched\n";
     assert(admitted+refused==12000);
+    admitted=refused=0;
+    for (unsigned iteration=0;iteration<12000;++iteration) {
+        const unsigned first=1+random()%8;
+        const unsigned a=first+1+random()%60;
+        const unsigned b=a+1+random()%24;
+        std::vector<fleet24::Slot> jobs(100);
+        std::vector<fleet24::Time> base(jobs.size()), changed;
+        for (unsigned k=0;k<jobs.size();++k)
+            jobs[k]={10000+2150*k,15500+2150*k,k==b ? 0 : 1600+int(random()%490)};
+        assert(fleet24::check(base,0,base.size()-1,0,[&](std::size_t k){return jobs[k];},changed,false).fits);
+        base=changed;
+        jobs[b].service=jobs[a].service;
+        jobs[a].service=0;
+        if (iteration%5==0) jobs[b].due=jobs[b].ready+jobs[b].service;
+        const auto local=fleet24::check(base,first,b,base[first-1],
+                                        [&](std::size_t k){return jobs[k];},changed);
+        fleet24::Time end=0;
+        bool oracle=true;
+        for (const auto& j:jobs) {
+            if (!j.service) continue;
+            end=std::max(end,j.ready)+j.service;
+            if (end>=j.due) {oracle=false;break;}
+        }
+        assert(oracle==local.fits);
+        if (local.fits) ++admitted; else ++refused;
+    }
+    std::cout<<admitted<<" transfers admitted, "<<refused<<" rejected, independent calendar matched\n";
 }

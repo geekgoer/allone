@@ -187,6 +187,13 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
     resume45=getattr(args,'gust45_continue',False)
     trial_id=getattr(args,'trial_nonce',folder.name) if getattr(args,'stage',None) in ('six-gust45','six-gate-risk') else None
     if trial_id:cfg['trial_id']=trial_id
+    isolated=case.get('isolated_trial',False)
+    if isolated:
+        from .admission_trial_identity import command_base, isolated_process, reconcile
+        if not trial_id:
+            raise ValueError('isolated flight needs a trial identifier')
+        isolated_process(args,folder)
+        cfg['trial_command_base']=command_base(trial_id)
     if synchronized:
         cfg.update(speed_study=True,route_finish_ms=case['route_finish_ms'])
     if wind is not None or synchronized:
@@ -253,6 +260,10 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
                 if joint18 is not None:
                     for name in vehicles:
                         client.client.call('falconFeatureAuditBegin',name)
+                        if isolated:
+                            audit=json.loads(client.client.call('falconFeatureAudit',name))
+                            if not audit.get('enabled') or audit.get('vehicle')!=name or audit.get('events'):
+                                raise RuntimeError('adoption journal did not reset for '+name)
                 stop=Event()
                 with ThreadPoolExecutor(max_workers=len(vehicles)+int(wind is not None or synchronized)) as pool:
                     futures=[pool.submit(collect,stop,args.sim_host,args.port,v,bool(period_window) or joint18 is not None)
@@ -285,6 +296,10 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
                             announced=perf_counter_ns()
                             if synchronized:
                                 resume=origin-int(case.get('resume_lead_ms',5)*1e6)
+                                if isolated and origin<=announced:
+                                    write_json(folder/'start_clock.json',dict(trial_id=trial_id,release_origin_ns=origin,
+                                               origin_received_ns=announced,error='stale_start_before_resume'))
+                                    raise RuntimeError('board reported an already elapsed start')
                                 stop.wait(max(0.,(resume-perf_counter_ns())/1e9))
                                 call_ns=perf_counter_ns()
                                 client.simPause(False)
@@ -330,13 +345,18 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
                             audits[name]=json.loads(client.client.call('falconFeatureAudit',name))
                         except Exception as e:
                             audits[name]=dict(error=repr(e))
-                    write_json(folder/'adoption_audit.json',audits)
+                    write_json(folder/('adoption_wire.json' if isolated else 'adoption_audit.json'),audits)
                 if board.returncode or not stdout.strip():
                     raise RuntimeError(f'board command exited {board.returncode}')
                 results=json.loads(stdout.splitlines()[-1])
                 write_json(folder/'result.json',results)
                 if trial_id and (results.get('trial_id')!=trial_id or results.get('server_origin_ns')!=origin):
                     raise RuntimeError('wrong trial in board result')
+                if isolated:
+                    checked,issues=reconcile(results,audits,trial_id,origin,cfg['trial_command_base'])
+                    write_json(folder/'adoption_audit.json',checked)
+                    write_json(folder/'adoption_isolation.json',dict(trial_id=trial_id,command_base=cfg['trial_command_base'],
+                               accepted=sum(len(x['events']) for x in checked.values()),issues=issues))
         finally:
             if board.poll() is None:
                 board.kill()
