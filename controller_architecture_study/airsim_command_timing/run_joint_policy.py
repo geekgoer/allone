@@ -91,6 +91,19 @@ def score(folder):
         expected.update((tag,planned[tag-1]['model']) for tag in admitted)
         edits.extend(sorted(admitted))
     if 'gate_risk' in cfg['joint18']:
+        committed=sorted((x for j in rows for x in j.get('block_attempts',[])
+                          if x.get('status')=='block_installed'),key=lambda x:x['commit_ns'])
+        for block in committed:
+            off,on=block['off_tags'],block['on_tags']
+            if (len(set(off))!=2 or len(on) not in (0,2) or len(set(on))!=len(on)
+                    or set(off)&set(on) or any(t not in expected or rows[t-1].get('block_removed')!=block['donor_anchor'] for t in off)
+                    or any(t in expected or rows[t-1].get('block_application')!=block['donor_anchor'] for t in on)
+                    or any(planned[t-1]['model']!=16 for t in off+on)):
+                raise ValueError('invalid two-update atomic commitment')
+            for t in off:
+                del expected[t]
+            expected.update((t,16) for t in on)
+            edits.extend(on)
         for j in rows:
             d=j.get('risk_decision',{})
             if d.get('status')=='timing_installed':

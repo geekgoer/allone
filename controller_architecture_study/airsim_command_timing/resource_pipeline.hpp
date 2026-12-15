@@ -292,6 +292,8 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         std::vector<unsigned> timing_slots;
         unsigned selected=0;
         int nominal_ms=0, gate_ms=0;
+        bool block=false;
+        bool other_on=false;
     };
     struct RiskBatch {
         Ns freeze=0;
@@ -301,6 +303,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     std::vector<RiskOption> risk_options;
     std::vector<RiskBatch> risk_batches;
     std::vector<unsigned> risk_membership;
+    std::map<unsigned,unsigned> block_batches;
     std::vector<double> current_risk(names.size(),1e6);
     std::vector<Ns> current_risk_until(names.size(),0);
     const auto risk_enabled=risk_spec.value("enable",false);
@@ -320,18 +323,41 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         const unsigned mid=opt.at("mid"), second=opt.at("second");
         const auto positions=opt.value("timing_slots",std::vector<unsigned>{});
         const bool timing=!positions.empty();
+        const bool block=opt.value("block",false);
         const int gate=opt.at("gate");
         auto& w=jobs[i];
         require(risk_enabled && i<mid && mid<second && second<jobs.size() &&
-                (timing || jobs[mid].optional) && !w.optional && !jobs[second].optional &&
+                (block || timing || jobs[mid].optional) && !w.optional && (block || !jobs[second].optional) &&
                 w.model==16 && (timing || jobs[mid].model==16) && jobs[second].model==16 &&
                 w.owner==jobs[mid].owner && w.owner==jobs[second].owner &&
-                (timing || jobs[mid].release==w.release+90*ms) && jobs[second].release==w.release+180*ms &&
+                (timing || jobs[mid].release==w.release+90*ms) &&
+                jobs[second].release==w.release+(block?270:180)*ms &&
                 gate>=1 && gate<=3,"invalid gate risk edit");
         gate_risk::Frame frame{triple(opt.at("center")),opt.at("nx"),opt.at("ny"),opt.at("half_width"),
                                opt.at("half_height"),opt.at("body")};
         w.risk_index=int(risk_options.size());
-        risk_options.push_back({i,mid,second,gate,frame,opt.at("key").get<std::string>(),{},0});
+        risk_options.push_back({i,mid,second,gate,frame,opt.at("key").get<std::string>(),{},0,{},0,0,0,
+                                block,opt.value("other_on",false)});
+        if (block) {
+            require(gate==3 && !timing && jobs[second].model==16 &&
+                    jobs[mid].active==jobs[second].active && w.release+360*ms<horizon+origin,
+                    "invalid two-update block");
+            const auto& lane=per_plane[w.owner];
+            for (int offset:{180,360}) {
+                require(std::any_of(lane.begin(),lane.end(),[&](unsigned k){
+                    return jobs[k].release==w.release+offset*ms && jobs[k].active && !jobs[k].optional;
+                }),"block must retain both mandatory neighbors");
+            }
+            const unsigned group=opt.at("block_group");
+            const auto entry=block_batches.emplace(group,risk_batches.size());
+            if (entry.second) risk_batches.push_back({w.release-55*ms,false,{}});
+            const unsigned b=entry.first->second;
+            require(w.release-55*ms-risk_batches[b].freeze<=24*ms && risk_batches[b].indices.size()<8,
+                    "invalid block matching group");
+            risk_membership.push_back(b);
+            risk_batches[b].indices.push_back(w.risk_index);
+            continue;
+        }
         if (timing) {
             auto& option=risk_options.back();
             option.timing_slots=positions;
@@ -367,6 +393,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             audit["decision_ns"]=relative(started);
             audit["freeze_ns"]=relative(batch.freeze);
             audit["status"]="missing_or_stale";
+            if (r.block) audit["block"]=true;
             const auto& s=r.sample;
             const auto valid=[&] {
                 return !aborted && r.visible && r.visible<=batch.freeze &&
@@ -395,6 +422,15 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                 {"y_m",z.y},{"z_m",z.z},{"ey_m",z.ey},{"vy_mps",z.vy},{"margin_m",z.margin},
                 {"threshold_m",risk_threshold},{"cost_before_us",required},{"mid_tag",jobs[r.mid].tag},
                 {"second_tag",jobs[r.second].tag}};
+            if (r.block) {
+                audit["block"]=true;
+                audit["block_active"]=jobs[r.mid].active;
+                audit["other_on"]=r.other_on;
+                audit["effect_key"]=r.key;
+                audit["status"]="block_observed";
+                targets.push_back({i,z});
+                continue;
+            }
             if (!r.timing_slots.empty()) {
                 const auto progress=(s.position[0]-start_x[first.owner])/forward[first.owner];
                 const double sample_ms=double(relative(clock.earliest(s.stamp)))/ms;
@@ -422,6 +458,130 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             if (z.margin>risk_threshold) continue;
             audit["status"]="candidate_cap";
             targets.push_back({i,z});
+        }
+        if (risk_options[batch.indices.front()].block) {
+            const auto mode=risk_spec.value("block_mode",std::string("observe"));
+            auto& journal=jobs[risk_options[batch.indices.front()].first].log;
+            const double noise=risk_spec.value("block_h_cm",1.);
+            const double floor=risk_spec.value("block_floor_cm",0.);
+            struct Move {unsigned donor,receiver; double score,low,high,donor_margin,receiver_margin;};
+            std::vector<Move> moves;
+            auto attempts=Json::array();
+            const unsigned none=risk_options.size();
+            const auto effect=[&](const Candidate& candidate, double& lo,double& hi,double& margin) {
+                const auto& r=risk_options[candidate.index];
+                const auto& z=candidate.estimate;
+                if (z.tau<=.12 || z.tau>1.6) return false;
+                const char* trend=std::abs(z.vy)<.025 ? "steady" : z.ey*z.vy>0 ? "outward" : "return";
+                const auto parent=r.key+(r.other_on?"/1":"/0");
+                const auto key=parent+"/"+trend;
+                const auto& e=risk_effects.count(key) ? risk_effects.at(key) : risk_effects.value(parent,Json::object());
+                if (e.empty()) return false;
+                const double nominal=e.at("margin_cm");
+                margin=nominal-100.*std::abs(z.ey)-e.value("motion_weight",0.)*100.*std::max(0.,z.ey*z.vy>0. ? std::abs(z.vy)*z.tau : 0.);
+                lo=e.at("low_cm"); hi=e.at("high_cm");
+                if (jobs[r.mid].active) margin+=e.value("gain_cm",0.);
+                return true;
+            };
+            unsigned compared=0;
+            for (const auto& a:targets) {
+                auto& d=risk_options[a.index];
+                if (!jobs[d.mid].active || mode=="observe") continue;
+                if (mode=="save") {
+                    double dl=0.,dh=0.,dm=0.;
+                    if (effect(a,dl,dh,dm) && dh<=noise && dm-std::max(0.,dh)>=floor)
+                        moves.push_back({a.index,none,noise-dh,0.,dh,dm,0.});
+                    continue;
+                }
+                for (const auto& b:targets) {
+                    auto& r=risk_options[b.index];
+                    if (jobs[r.mid].active || jobs[d.first].owner==jobs[r.first].owner || compared==4) continue;
+                    ++compared;
+                    double dl=0.,dh=0.,dm=0.,rl=0.,rh=0.,rm=0.;
+                    bool available=effect(a,dl,dh,dm) && effect(b,rl,rh,rm);
+                    const double gain=std::min(dm-std::max(0.,dh),rm+std::max(0.,rl))-std::min(dm,rm);
+                    attempts.push_back({{"donor",jobs[d.first].tag},{"receiver",jobs[r.first].tag},
+                        {"supported",available},{"score_cm",gain},{"donor_margin_cm",dm},{"receiver_margin_cm",rm},
+                        {"receiver_gain_cm",rl},{"donor_loss_cm",dh}});
+                    if (mode=="force" || (available && rl>0. && gain>noise &&
+                        dm-std::max(0.,dh)>=floor && rm+rl>=floor))
+                        moves.push_back({a.index,b.index,mode=="force"?1.:gain,rl,dh,dm,rm});
+                }
+            }
+            std::sort(moves.begin(),moves.end(),[](const Move& a,const Move& b){return a.score>b.score;});
+            for (const auto& move:moves) {
+                auto& d=risk_options[move.donor];
+                auto* r=move.receiver==none ? nullptr : &risk_options[move.receiver];
+                const auto& donor=jobs[d.first];
+                const std::vector<unsigned> off{d.mid,d.second};
+                const auto on=r ? std::vector<unsigned>{r->mid,r->second} : std::vector<unsigned>{};
+                const auto has=[](const std::vector<unsigned>& v,std::size_t k){
+                    return std::find(v.begin(),v.end(),k)!=v.end();
+                };
+                const auto last=r ? std::max(d.second,r->second) : d.second;
+                const auto min_edit=r ? std::min(d.mid,r->mid) : d.mid;
+                const auto alive=[&](const RiskOption& opt,Ns t,bool active) {
+                    const auto& first=jobs[opt.first];
+                    if (gate_used[first.owner][opt.gate] || t+ms>=first.release ||
+                        opt.sample.id!=matched_versions[first.owner] ||
+                        t-clock.earliest(opt.sample.stamp)>freshness) return false;
+                    for (auto k:{opt.mid,opt.second}) {
+                        const auto& w=jobs[k];
+                        if (w.active!=active || w.ready || w.dispatched || w.retired) return false;
+                    }
+                    return true;
+                };
+                const auto at=now();
+                const auto from=cursor;
+                const auto begin=std::max(busy_until,relative(at)/1000);
+                const auto delta=r ? 0 : -(jobs[d.mid].cost+jobs[d.second].cost);
+                const auto still_current=[&](Ns time) {
+                    return !aborted && time-started<ms && min_edit>=from && alive(d,time,true)
+                        && (!r || alive(*r,time,false)) && required+delta<=budget;
+                };
+                Json record={{"donor_anchor",donor.tag},{"receiver_anchor",r?jobs[r->first].tag:0},
+                    {"off_tags",{d.mid+1,d.second+1}},{"on_tags",Json::array()},
+                    {"score_cm",move.score},{"cost_before_us",required},{"delta_us",delta},
+                    {"cursor",from+1},{"begin_us",begin},{"last_edit",last+1}};
+                for (auto k:on) record["on_tags"].push_back(k+1);
+                if (!still_current(at) || last-from>=256) {
+                    record["status"]=last>=from+256?"block_scan_limit":"block_stale";
+                    attempts.push_back(std::move(record));
+                    continue;
+                }
+                const auto checked=fleet24::check(ends,from,last,begin,[&](std::size_t k) {
+                    if (k-from==256) return fleet24::Slot{0,0,1};
+                    return slot(k,has(on,k) || (jobs[k].active && !has(off,k) && !jobs[k].dispatched)
+                        ? jobs[k].service : 0);
+                },rebuild);
+                const auto commit=now();
+                record["checked"]=rebuild.size();
+                record["status"]=!checked.fits ? "block_calendar" : !still_current(commit) ? "block_stale" :
+                                 mode=="shadow" ? "block_shadow" : "block_installed";
+                if (record["status"]!="block_installed") {
+                    attempts.push_back(std::move(record));
+                    continue;
+                }
+                std::copy(rebuild.begin(),rebuild.end(),ends.begin()+from);
+                for (auto k:off) {
+                    jobs[k].active=false;
+                    jobs[k].log["block_removed"]=donor.tag;
+                }
+                for (auto k:on) {
+                    jobs[k].active=true;
+                    jobs[k].log["block_application"]=donor.tag;
+                }
+                required+=delta;
+                gate_used[donor.owner][3]=true;
+                if (r) gate_used[jobs[r->first].owner][3]=true;
+                record["commit_ns"]=relative(commit);
+                record["cost_after_us"]=required;
+                attempts.push_back(std::move(record));
+                break;
+            }
+            journal["block_attempts"]=std::move(attempts);
+            journal["risk_batch_us"]=(now()-started)/1000;
+            return;
         }
         std::sort(targets.begin(),targets.end(),[&](const Candidate& a,const Candidate& b){
             const auto& x=jobs[risk_options[a.index].first]; const auto& y=jobs[risk_options[b.index].first];
