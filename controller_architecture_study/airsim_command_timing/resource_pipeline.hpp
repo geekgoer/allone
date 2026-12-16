@@ -41,9 +41,18 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     const auto continuity=settings.value("recovery",Json::object());
     const bool time_joint=continuity.value("time_joint",false);
     const bool time_joint_order=continuity.value("time_joint_order",false);
+    const bool base19=continuity.value("base19",false);
+    const int midpoint_ms=continuity.value("midpoint_ms",90);
     const auto recovery_mode=continuity.value("mode",std::string());
     const auto segment_mode=continuity.value("segment_mode",std::string("whole"));
 #ifdef FALCON_SEVEN_SEGMENTS
+    const bool segment_mechanism=continuity.value("segment_mechanism",false);
+    const bool segment_shadow=continuity.value("segment_shadow",false);
+    const int segment_ready_us=continuity.value("segment_ready_prediction_us",4700);
+    const Ns segment_first_us=continuity.value("segment_window_start_us",0);
+    const Ns segment_last_us=continuity.value("segment_window_end_us",std::numeric_limits<int>::max());
+    require(segment_ready_us>=0 && segment_ready_us<=24000 &&
+            segment_first_us>=0 && segment_first_us<segment_last_us,"invalid segment observation window");
     struct SplitChoice {
         std::unique_ptr<segment::SplitDpu> engine;
         int front, tail, resumed, api;
@@ -78,6 +87,8 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     const bool recovery_exchange=continuity.value("exchange",false);
     const int recovery_service=continuity.value("reserve_service_us",0);
     const auto test_action=continuity.value("test_action",std::string());
+    require((base19 && seven_models && time_joint && (midpoint_ms==65 || midpoint_ms==75 || midpoint_ms==90))
+            || (!base19 && midpoint_ms==90),"invalid base 19 grid");
     require(!risk || calendar,"gate risk requires the fixed-order calendar");
     require(!calendar || six_models || seven_models,"fixed-order calendar requires a supported model menu");
     const bool rotate=settings.count("rate_quota")!=0;
@@ -121,7 +132,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     const auto policy=settings.value("ready_policy",std::string("edf"));
     const bool joint=policy=="joint18_v1";
     require(!seven_models || !joint,"seven models require the fixed calendar dispatcher");
-    const Ns delivery_ns=(joint ? 6 : 5)*ms;
+    const Ns delivery_ns=(joint || base19 ? 6 : 5)*ms;
     const bool dispatch_audit=restricted || settings.count("joint_dispatch")!=0;
     const auto dispatch_mode=settings.value("joint_dispatch",std::string(restricted && !joint ? "edf" : "sigma"));
     require(!dispatch_audit || (joint && dispatch_mode=="sigma") || ((joint || restricted) && dispatch_mode=="edf"),
@@ -135,7 +146,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     std::vector<f::Trajectory> guides;
     double price=0.;
     const bool reassign=continuity.count("reassign")!=0;
-    if (joint || patch || risk || reassign) {
+    if (joint || patch || risk || reassign || (base19 && continuity.count("gate3_time_s"))) {
         for (const auto& layout:cfg.at("layouts")) guides.push_back(f::Trajectory::from_layout(layout));
     }
     if (joint || patch) {
@@ -277,8 +288,8 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             auto& w=jobs[*k];
             w.successor=successor;
             if (w.recovery_extra)
-                require(table[*k].at("period_ms")==90 && successor>w.release &&
-                    successor-w.release<=90*ms,"invalid recovery midpoint or successor");
+                require(table[*k].at("period_ms")==midpoint_ms && successor>w.release &&
+                    successor-w.release<=midpoint_ms*ms,"invalid recovery midpoint or successor");
             if (w.active && !w.recovery_extra) successor=w.release;
         }
     }
@@ -375,6 +386,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         int donor_model=0;
         bool require_donor=false;
         bool decided=false;
+        std::vector<int> upgrades;
     };
     std::vector<Transfer> transfers;
     std::vector<std::vector<std::pair<unsigned,unsigned>>> transfer_events(jobs.size());
@@ -388,7 +400,8 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             auto choices=option.at("donors").get<std::vector<unsigned>>();
             const int picked=option.value("model",0);
             require(r<jobs.size() && choices.size()<=4 &&
-                    (picked ? time_joint && picked>0 && picked<static_cast<int>(allowed.size()) && allowed[picked] &&
+                    (base19 ? (jobs[r].active || jobs[r].recovery_extra) :
+                     picked ? time_joint && picked>0 && picked<static_cast<int>(allowed.size()) && allowed[picked] &&
                         (jobs[r].active || jobs[r].recovery_extra) :
                         !jobs[r].active && jobs[r].recovery_extra && !choices.empty()),"invalid receiver midpoint");
             const auto group=unsigned(transfers.size());
@@ -396,13 +409,21 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             t.model=picked;
             t.donor_model=option.value("donor_model",0);
             t.require_donor=option.value("require_donor",false);
+            if (base19) {
+                t.upgrades=option.value("upgrade_models",std::vector<int>{});
+                require(t.upgrades.size()<=2 && !picked && !t.donor_model && !t.require_donor,
+                        "invalid base19 action menu");
+                for (const auto m:t.upgrades)
+                    require(m>=1 && m<static_cast<int>(allowed.size()) && allowed[m] && m!=19,
+                            "invalid upgrade model");
+            }
             require(!t.donor_model || (seven_models && t.require_donor && jobs[r].active &&
                     t.donor_model>0 && t.donor_model<static_cast<int>(allowed.size()) &&
                     allowed[t.donor_model]),"invalid donor replacement model");
             for (auto d:choices) {
                 require(d<jobs.size() && jobs[d].active &&
-                        (jobs[d].recovery_extra || t.donor_model) &&
-                        jobs[d].owner!=jobs[r].owner && (picked || jobs[d].model==jobs[r].model) &&
+                        (jobs[d].recovery_extra || t.donor_model || (base19 && jobs[d].model!=19)) &&
+                        jobs[d].owner!=jobs[r].owner && (base19 || picked || jobs[d].model==jobs[r].model) &&
                         std::abs(jobs[d].release-jobs[r].release)<=36*ms,"invalid donor midpoint");
                 t.members.push_back(d);
                 t.freeze=std::min(t.freeze,jobs[d].release-12*ms);
@@ -459,24 +480,31 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                 {"error_m",z.e},{"error_rate_mps",z.slope},{"lead_s",z.lead}};
         };
         const auto rz=infer(0);
-        const int model=t.model ? t.model : target.model;
-        const int candidate_cost=costs.at(std::to_string(model)).at("api_us");
-        const int candidate_service=costs.at(std::to_string(model)).at("service_us").get<int>()+80;
-        const int donor_new_cost=t.donor_model ? costs.at(std::to_string(t.donor_model)).at("api_us").get<int>() : 0;
-        const int donor_new_service=t.donor_model ? costs.at(std::to_string(t.donor_model)).at("service_us").get<int>()+80 : 0;
         const auto was_enabled=target.active;
         const auto old_model=target.model;
-        for (unsigned m=t.model && !t.require_donor ? 0 : 1;m<t.members.size();++m) {
+        const bool risky=rz.valid && rz.lead>=.10 && rz.lead<=.65 && rz.e*rz.slope>0.;
+        const bool model_useful=risky && rz.m<half_width-.03 &&
+            (!seven_models || (std::abs(rz.e)>=.08 && std::abs(rz.slope)>=.08));
+        bool needed_donor=false;
+        const auto attempt=[&](unsigned m,int model,bool edit_model) {
             const bool direct=m==0;
             const auto d=t.members[m];
             auto& donor=jobs[d];
             const auto dz=infer(m);
             auto log=note(m,dz);
+            log["candidate_model"]=model;
+            log["direct"]=direct;
             const auto time=now();
             const auto from=cursor;
             const auto last=std::max(d,t.receiver);
             const auto deadline=std::min(donor.release,target.release);
-            const bool keep_donor=!direct && t.donor_model;
+            const int donor_model=!direct && base19 && donor.model!=19 ? 19 : t.donor_model;
+            const bool keep_donor=!direct && donor_model;
+            const int candidate_cost=costs.at(std::to_string(model)).at("api_us");
+            const int candidate_service=costs.at(std::to_string(model)).at("service_us").get<int>()+80;
+            const int donor_new_cost=keep_donor ? costs.at(std::to_string(donor_model)).at("api_us").get<int>() : 0;
+            const int donor_new_service=keep_donor ?
+                costs.at(std::to_string(donor_model)).at("service_us").get<int>()+80 : 0;
             const auto can_commit=[&](Ns at){
                 return !aborted && at+ms<deadline && at<started+ms &&
                     target.active==was_enabled && (direct || donor.active) && !transferred[d] && !transferred[t.receiver] &&
@@ -494,12 +522,14 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                 const Ns hold=old+250*ms-donor.successor-55*ms;
                 log["hold_margin_us"]=hold/1000;
                 reason="state_does_not_favor_exchange";
-                const bool supported=t.model && rz.lead>=.10 && rz.lead<=.65 &&
-                    rz.m<half_width-.03 && rz.e*rz.slope>0. &&
-                    (!seven_models || (std::abs(rz.e)>=.08 && std::abs(rz.slope)>=.08));
-                if (force || (t.model ? supported && (direct ||
+                const bool qualifies=base19 ?
+                    (model==old_model ? (!was_enabled && risky) : model_useful) &&
+                    (direct || (dz.m>=floor && rz.m<dz.m-noise && dz.e*dz.slope<=0. &&
+                                (keep_donor || donor.recovery_extra))) :
+                    (t.model ? model_useful && (direct ||
                         (dz.m>=floor && rz.m<dz.m-noise && dz.e*dz.slope<=0.)) :
-                        rz.lead>0. && dz.m>=floor && rz.m<dz.m-noise && rz.e*rz.slope>0. && dz.e*dz.slope<=0.)) {
+                        rz.lead>0. && dz.m>=floor && rz.m<dz.m-noise && rz.e*rz.slope>0. && dz.e*dz.slope<=0.);
+                if (force || qualifies) {
                     reason="hold_or_release_guard";
                     if ((direct || (keep_donor ? donor.release+55*ms<old+250*ms : hold>0)) &&
                         target.release+55*ms<prior+250*ms &&
@@ -515,7 +545,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                             if ((!direct && !keep_donor && i==d) ||
                                 (i!=t.receiver && (!w.active || w.retired || w.dispatched)))
                                 return slot(i,0);
-                            const int cost=t.model && i==t.receiver ? candidate_service :
+                            const int cost=edit_model && i==t.receiver ? candidate_service :
                                            keep_donor && i==d ? donor_new_service :
                                            time_joint ? w.service : std::max(w.service,service);
                             auto q=slot(i,cost);
@@ -538,18 +568,20 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                         const bool afford=time_joint ? live_api+delta<=edited_api_cap && required+delta<=edited_api_cap :
                                                       required+delta<=budget;
                         if (result.fits && !afford) reason="api_budget";
+                        if (direct && (!result.fits || !afford)) needed_donor=true;
                         if (result.fits && can_commit(now()) && afford) {
+                            const auto committed=relative(now());
                             std::copy(rebuild.begin(),rebuild.end(),ends.begin()+from);
                             required+=delta; live_api+=delta;
                             if (!direct && !keep_donor) donor.active=false;
                             target.active=true;
                             transferred[d]=transferred[t.receiver]=true;
                             if (keep_donor) {
-                                donor.log["time_joint_model"]={{"before",donor.model},{"after",t.donor_model},
+                                donor.log["time_joint_model"]={{"before",donor.model},{"after",donor_model},
                                     {"was_enabled",true},{"delta_us",donor_new_cost-donor.cost},
-                                    {"direct",true},{"pair_target",target.tag},{"committed_ns",relative(now())}};
-                                donor.log["model"]=t.donor_model;
-                                donor.model=t.donor_model; donor.cost=donor_new_cost; donor.service=donor_new_service;
+                                    {"direct",true},{"pair_target",target.tag},{"committed_ns",committed}};
+                                donor.log["model"]=donor_model;
+                                donor.model=donor_model; donor.cost=donor_new_cost; donor.service=donor_new_service;
                             } else if (!direct) {
                                 waiting_for_recovery[donor.owner]=donor.successor;
                                 donor.log["transfer_to"]=target.tag;
@@ -557,13 +589,13 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                                 donor.log["transfer_successor_ms"]=relative(donor.successor)/ms;
                                 target.log["transfer_from"]=donor.tag;
                             }
-                            if (t.model) {
+                            if (edit_model) {
                                 target.model=model; target.cost=candidate_cost; target.service=candidate_service;
                                 target.log["model"]=model;
                                 target.log["time_joint_model"]={{"before",old_model},{"after",model},
                                     {"was_enabled",was_enabled},{"delta_us",delta},{"direct",direct || keep_donor},
                                     {"pair_donor",keep_donor ? donor.tag : 0},
-                                    {"committed_ns",relative(now())}};
+                                    {"committed_ns",committed}};
                             }
                             reason="installed";
                             chosen=int(d);
@@ -573,7 +605,36 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             }
             log["reason"]=reason;
             journal.push_back(std::move(log));
-            if (chosen>=0 || now()>=started+ms) break;
+        };
+        if (base19) {
+            std::vector<int> models;
+            const bool combined_first=!was_enabled && model_useful && rz.m<.30;
+            if (!was_enabled && !combined_first) models.push_back(old_model);
+            for (auto m:t.upgrades) if (m!=old_model) models.push_back(m);
+            if (combined_first) models.push_back(old_model);
+            if (models.empty()) journal.push_back({{"reason","no_supported_action"}});
+            for (const auto m:models) {
+                if (chosen>=0 || now()>=started+ms || total_checked>=256) break;
+                attempt(0,m,true);
+            }
+            // Direct changes use the available budget first. Only examine a
+            // donor after a qualified direct candidate needs time or budget.
+            if (chosen<0 && needed_donor && !models.empty()) {
+                auto ordered=t.members;
+                std::stable_sort(ordered.begin()+1,ordered.end(),[&](unsigned a,unsigned b){
+                    return (jobs[a].model!=19)>(jobs[b].model!=19);
+                });
+                for (auto d=ordered.begin()+1;d!=ordered.end();++d) {
+                    if (chosen>=0 || now()>=started+ms || total_checked>=256) break;
+                    const auto member=std::find(t.members.begin()+1,t.members.end(),*d)-t.members.begin();
+                    attempt(unsigned(member),models.front(),true);
+                }
+            }
+        } else {
+            for (unsigned m=t.model && !t.require_donor ? 0 : 1;m<t.members.size();++m) {
+                attempt(m,t.model ? t.model : old_model,t.model!=0);
+                if (chosen>=0 || now()>=started+ms) break;
+            }
         }
         target.log["admission_transfer"]={{"receiver",note(0,rz)},{"donors",std::move(journal)},
             {"fixture",force},{"freeze_ns",relative(t.freeze)},{"lock_acquired_ns",relative(started)},
@@ -1675,8 +1736,11 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                         const double gain=y*first.service-x*other.service;
                         const bool versions=first.input.id==matched_versions[first.owner] &&
                                             other.input.id==matched_versions[other.owner];
-                        const bool change=time_joint_order && !first.time_joint_yielded && versions && reverse &&
-                            (!original || ((test_action=="time_sigma" || gain>300.) && first.service>=2000)) &&
+                        const bool edf=base19 && continuity.value("local_edf",false);
+                        const bool useful=edf ? other.tag==edf_tag : ((test_action=="time_sigma" || gain>300.) &&
+                            (base19 || first.service>=2000));
+                        const bool change=(edf || time_joint_order) && !first.time_joint_yielded && versions && reverse &&
+                            (!original || useful) &&
                             now()-decision_start<ms && feasible(other,first,now()/1000,guard);
                         auto& chosen=change ? other : first;
                         chosen.log["time_joint_dispatch"]={{"head",first.tag},{"peer",other.tag},{"at_ns",relative(decision_start)},
@@ -1685,7 +1749,8 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                             {"head_service_us",first.service},{"peer_service_us",other.service},
                             {"head_weight",x},{"peer_weight",y},{"score_gain_us",gain},
                             {"head_cutoff_ns",relative(first.cutoff)},{"peer_cutoff_ns",relative(other.cutoff)},
-                            {"swapped",change},{"already_yielded",first.time_joint_yielded},{"versions",versions}};
+                            {"swapped",change},{"local_edf",edf},
+                            {"already_yielded",first.time_joint_yielded},{"versions",versions}};
                         if (change) {
                             first.time_joint_yielded=true;
                             next=&ready[other.owner];
@@ -1784,17 +1849,30 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             std::size_t split_peer=jobs.size();
             SplitChoice* split=nullptr;
             const int segment_guard=continuity.value("segment_guard_us",350);
-            if (segment_mode!="whole" && calendar && cursor+1<jobs.size() &&
-                *next==&jobs[cursor] && count==1 && !(**next).time_joint_yielded) {
+            if ((segment_mode!="whole" || segment_shadow || segment_mechanism) &&
+                calendar && cursor+1<jobs.size() && *next==&jobs[cursor] &&
+                !(**next).time_joint_yielded) {
                 auto& lead=**next;
                 auto peer=cursor+1;
                 while (peer<jobs.size() && peer-cursor<256 &&
                        (!jobs[peer].active || jobs[peer].retired || jobs[peer].dispatched)) ++peer;
                 const auto begin=now();
-                const auto predicted=peer<jobs.size() ? jobs[peer].release+
-                    continuity.value("segment_ready_prediction_us",4700)*1000 : 0;
-                if (peer<jobs.size() && peer-cursor<256 && lead.owner!=jobs[peer].owner &&
-                    predicted>=begin-400000 && predicted<=begin+1500000) {
+                const auto predicted=peer<jobs.size() ? jobs[peer].release+segment_ready_us*1000 : 0;
+                const auto begin_us=relative(begin)/1000;
+                const bool observed=base19 && (lead.model==16 || lead.model==22) &&
+                                    segment_first_us<=begin_us && begin_us<=segment_last_us &&
+                                    peer<jobs.size() && peer-cursor<256 && lead.owner!=jobs[peer].owner;
+                const auto predicted_in_window=predicted>=begin-400000 && predicted<=begin+1500000;
+                if (observed) {
+                    const auto& candidate=jobs[peer];
+                    lead.log["segment_probe"]={{"peer",candidate.tag},{"at_ns",relative(begin)},
+                        {"predicted_ns",relative(predicted)},{"one_ready",count==1},
+                        {"already_ready",ready[candidate.owner]==&candidate},{"prediction",predicted_in_window},
+                        {"long_weight",dispatch_weight(lead)},{"mechanism",segment_mechanism}};
+                }
+                if (count==1 && segment_mode!="whole" && (!base19 || observed) &&
+                    peer<jobs.size() && peer-cursor<256 && lead.owner!=jobs[peer].owner &&
+                    predicted_in_window) {
                     auto& alternate=jobs[peer];
                     if (segment_mode=="wait") {
                         const auto limit=std::min({begin+1200000,
@@ -1896,13 +1974,19 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                         const auto decision=segment::decide_tail(inputs,300.);
                         w.log["segment_yield_check"]={{"peer",peer.tag},{"boundary_ns",relative(at)},
                             {"new_during_prefix",decision.new_during_prefix},{"continue_fits",decision.continuation_fits},
-                            {"insert_fits",decision.insertion_fits},{"benefit_us",decision.benefit_us}};
+                            {"insert_fits",decision.insertion_fits},{"benefit_us",decision.benefit_us},
+                            {"long_weight",inputs.long_weight},{"peer_weight",inputs.peer_weight},
+                            {"peer_visible_ns",relative(visible)}};
                         if (decision.yield && spent+w.cost+peer.cost<=budget) {
                             yielded=&peer;
                             ready[peer.owner]=nullptr;
                             peer.dispatched=true;
                             busy_until=relative(at)/1000+peer.service+split->resumed;
                         }
+                    } else if (base19) {
+                        w.log["segment_yield_check"]={{"peer",peer.tag},{"boundary_ns",relative(at)},
+                            {"new_during_prefix",false},{"continue_fits",false},{"insert_fits",false},
+                            {"benefit_us",0.},{"not_ready_or_stale",true}};
                     }
                     lock.unlock();
                 }

@@ -75,8 +75,10 @@ def action_rows(jobs,book,origin,services):
             successor=next((x for x in jobs[peer:] if x['vehicle']==donor['vehicle'] and x['tag'] in book),{})
         ts=lambda e:(book[e['tag']]['adopted_ns']-origin)/1e6 if e.get('tag') in book else None
         at=ts(j); prev=ts(before); after_ms=ts(after)
+        kind=('T+c' if mode['before']!=mode['after'] else 'T') if mode and not mode['was_enabled'] else (
+            'c_swap' if peer else 'c+donor' if mode and d else 'c' if mode else 'T')
         actual.append(dict(tag=t,vehicle=j['vehicle'],release_ms=j['release_ms'],
-            kind='c_swap' if peer else 'T+c' if mode and not mode['was_enabled'] else 'c+donor' if mode and d else 'c' if mode else 'T',
+            kind=kind,
             model=j['model'],inferred=j.get('inferred_model'),output=j.get('dnn_output'),
             prior_model=mode.get('before',16),next_model=after.get('inferred_model'), status=j['status'],
             adopt_ms=at,previous_adopt_ms=prev,next_adopt_ms=after_ms,
@@ -191,7 +193,8 @@ def evaluate(out,stage,verify=False):
     data=read(dest/'audit.json')
     profile=read(folder/'profile/profile.json')
     services={int(m):v['service_us']+80 for m,v in profile['costs'].items()}
-    seven=bool(read(folder/'gate3_freeze.json').get('seven_trials_sha256'))
+    frozen=read(folder/'gate3_freeze.json')
+    seven=any(k in frozen for k in ('seven_trials_sha256','base19_trials_sha256','base19_segment'))
     actions=[]; choices=[]; order=[]; runs=[]; samples=[]; aircraft=[]
     for r in data['runs']:
         path=folder/r['id']

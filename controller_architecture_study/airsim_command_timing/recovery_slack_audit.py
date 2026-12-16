@@ -247,7 +247,7 @@ def audit(source,out):
     seven=False
     for stage in freezes:
         frozen=read(stage/'gate3_freeze.json')
-        seven=seven or bool(frozen.get('seven_trials_sha256'))
+        seven=seven or any(k in frozen for k in ('seven_trials_sha256','base19_trials_sha256','base19_segment'))
         for plan in frozen['rows']:
             folder=stage/plan['id']
             rec=folder/'result.json'
@@ -268,7 +268,11 @@ def audit(source,out):
             next_base={}
             for j in reversed(jobs):
                 v=j['vehicle']
-                kind,serving=role(case,j)
+                if 'base19_trials_sha256' in frozen:
+                    declared=plan['jobs'][j['tag']-1]
+                    kind,serving=declared['recovery_role'],declared.get('serving_gates',[])
+                else:
+                    kind,serving=role(case,j)
                 j.update(kind=kind,serving=serving,next_mandatory_ms=next_base.get(v))
                 if kind!='extra' and j['status']!='unused_opportunity':
                     next_base[v]=j['release_ms']
@@ -347,7 +351,7 @@ def audit(source,out):
                 expiry_input_reasons={k:sum(j.get('recovery_sample',{}).get(k,0) for j in jobs)
                                       for k in ('empty','timeout','other_version','matching')},
                 max_inter_adoption_ms=max(((b[0]-a[0])/1000 for q in receipts.values() for a,b in zip(q,q[1:])),default=0.))
-            if (len(case['vehicles'])==45 or frozen.get('seven_trials_sha256')) and stage.name!='preflight' and source==stage:
+            if (len(case['vehicles'])==45 or seven) and stage.name!='preflight' and source==stage:
                 winds=read(folder/'wind.json')
                 tracks=read(folder/'tracks.json')
                 single['wind']=(wind_evidence(winds,dict(Drone2=tracks.get('Drone2',[])),winds['origin_ns'],plan,30)
@@ -387,6 +391,10 @@ def audit(source,out):
                              ('B','P'),('P','C'),('W','C'),('whole','wait'),('whole','split'),
                              ('whole','yield'),('wait','yield'),('split','yield'))+tuple(
             (m,'C') for m in sorted(methods) if m.startswith('A') and len(m)>1)
+        if 'base19_trials_sha256' in frozen:
+            contrasts+=tuple((a,b) for a,b in (('U','C'),('A19','T'),('T','TC'),('TC','C'),('TC','TCS'),
+                                               ('TCS','C'),('one19','two19'),('one19','one22'),
+                                               ('two19','mix20or22'),('one22','two19')) if {a,b}<=methods)
     pairs,contrasts=compare_runs(comparison,contrasts,seven)
     emit(out/'pairs.csv',pairs)
     write_json(out/'audit.json',dict(stages=tally,dispatch=dispatch,incidents=all_failures,

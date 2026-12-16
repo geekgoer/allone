@@ -78,8 +78,16 @@ def score(folder):
                 trace=rows[pair_target-1]['admission_transfer'] if pair_target else row['admission_transfer']
                 if pair_target:
                     peer=rows[pair_target-1]['time_joint_model']
-                    if (peer.get('pair_donor')!=r or peer['before']!=model['after'] or
-                            peer['after']!=model['before'] or peer['delta_us']!=0 or
+                    base19=cfg['joint18'].get('recovery',{}).get('base19',False)
+                    costs=cfg['joint18']['costs']
+                    expected_delta=(costs[str(peer['after'])]['api_us']
+                                    -costs[str(peer['before'])]['api_us']*peer['was_enabled']
+                                    +costs[str(model['after'])]['api_us']-costs[str(model['before'])]['api_us'])
+                    if (peer.get('pair_donor')!=r or (base19 and
+                            (model['after']!=19 or peer['delta_us']!=expected_delta or
+                             model['committed_ns']!=peer['committed_ns'])) or (not base19 and
+                            (peer['before']!=model['after'] or peer['after']!=model['before'] or
+                             peer['delta_us']!=0)) or
                             planned[pair_target-1]['vehicle']==planned[r-1]['vehicle']):
                         raise ValueError('invalid same-cost two-aircraft model exchange')
                 if (not trace['installed'] or r in renamed or (r in expected)!=model['was_enabled'] or

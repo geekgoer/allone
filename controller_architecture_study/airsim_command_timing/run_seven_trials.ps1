@@ -1,6 +1,7 @@
 param([Parameter(Mandatory=$true)][string]$Output,
-      [ValidateSet('models','allocation','confirmation','development','development_dense','development_balanced','formal')][string[]]$Stages=@('models','allocation','confirmation','development','formal'),
-      [switch]$DenseNamespace)
+      [ValidateSet('setup','models','allocation','confirmation','development','development_dense','development_balanced','formal',
+                   'quality','guarded','calibrate','equal','segment_development','segment_development2','segment_formal')][string[]]$Stages=@('models','allocation','confirmation','development','formal'),
+      [switch]$DenseNamespace,[switch]$Base19)
 $ErrorActionPreference='Stop'
 Set-Location -LiteralPath (Join-Path $PSScriptRoot '../..')
 $out=(Resolve-Path -LiteralPath $Output).Path
@@ -83,23 +84,51 @@ try{
         if($LASTEXITCODE){throw 'Replay input failed'}
         scp @scp "$out/device/raw237.bin" "$out/device/mixed.json" "vitis-vm:${hostDir}/"
         if($LASTEXITCODE){throw 'Replay upload failed'}
-        ssh @hop "cd $hostDir && scp -o BatchMode=yes raw237.bin mixed.json axu3egb:$remote/ && ssh -o BatchMode=yes axu3egb 'cd $remote && ./capacity_replay raw237.bin mixed.json --buffered' > mixed.jsonl 2> mixed.stderr"
+        ssh @hop "cd $hostDir && scp -o BatchMode=yes raw237.bin mixed.json axu3egb:$remote/ && ssh -o BatchMode=yes axu3egb 'cd $remote && chmod u+x capacity_replay && ./capacity_replay raw237.bin mixed.json --buffered' > mixed.jsonl 2> mixed.stderr"
         $code=$LASTEXITCODE
         scp @scp "vitis-vm:${hostDir}/mixed.jsonl" "vitis-vm:${hostDir}/mixed.stderr" "$out/device/"
         if($code -or $LASTEXITCODE){throw 'Replay did not complete'}
         & $py -m "$pkg.seven_trials" device-audit $out
         if($LASTEXITCODE){throw 'Replay audit failed'}
     }
+    if($Base19 -and !(Test-Path -LiteralPath "$rt/arm_regressions.ok")){
+        $tests='base19_calendar_arm base19_mixed_arm base19_yield_arm base19_activation_arm'
+        ssh @hop "cd $hostDir && scp -p -o BatchMode=yes $tests axu3egb:$remote/ && ssh -o BatchMode=yes axu3egb 'cd $remote && sha256sum $tests && ./base19_calendar_arm && ./base19_mixed_arm && ./base19_yield_arm && ./base19_activation_arm'" |
+            Set-Content -LiteralPath "$rt/arm_regressions.log"
+        if($LASTEXITCODE){throw 'Base 19 ARM socket-free regression failed'}
+        '0' | Set-Content -LiteralPath "$rt/arm_regressions.ok" -Encoding ascii
+    }
     foreach($phase in $Stages){
-        & $py -m "$pkg.seven_trials" $phase $out
-        if($LASTEXITCODE){throw "Cannot freeze $phase"}
+        if($phase -eq 'setup'){continue}
         $folder="$out/$phase"
+        if($Base19 -and $phase -like 'segment_*'){
+            $folder="$out/segment_design/$($phase.Substring(8))"
+        }
+        if($Base19){
+            if(!(Test-Path -LiteralPath "$folder/gate3_freeze.json")){
+                if($phase -like 'segment_*'){throw "Segment phase must have a frozen plan: $phase"}
+                $segmentArgs=@()
+                if($phase -eq 'formal' -and (Test-Path "$out/segment_design/qualification.json")){
+                    $segmentArgs=@('--segment-evidence',"$out/segment_design/qualification.json")
+                }
+                & $py -m "$pkg.base19_trials" $phase $out @segmentArgs
+                if($LASTEXITCODE){throw "Cannot freeze $phase"}
+                if($phase -in 'guarded','calibrate','equal' -and !(Test-Path -LiteralPath "$folder/gate3_freeze.json")){continue}
+            }
+        }else{
+            & $py -m "$pkg.seven_trials" $phase $out
+            if($LASTEXITCODE){throw "Cannot freeze $phase"}
+        }
         if(!(Test-Path -LiteralPath "$folder/runtime/arm_resources")){
             Copy-Item -LiteralPath "$rt/arm_resources" -Destination "$folder/runtime" -Recurse
             Copy-Item -LiteralPath "$rt/board_binary.txt","$rt/goldens_board.json" -Destination "$folder/runtime"
         }
         & (Join-Path $PSScriptRoot 'run_large_pool.ps1') -Output $folder -Stage six-gate-risk
-        & $py -c "import sys; from pathlib import Path; from ${pkg}.time_joint_audit import evaluate; evaluate(Path(sys.argv[1]), sys.argv[2])" $out $phase
+        if($Base19 -and $phase -like 'segment_*'){
+            & $py -m "$pkg.base19_segment" audit --out "$out/segment_design" --stage $phase.Substring(8)
+        }else{
+            & $py -c "import sys; from pathlib import Path; from ${pkg}.time_joint_audit import evaluate; evaluate(Path(sys.argv[1]), sys.argv[2])" $out $phase
+        }
         if($LASTEXITCODE){throw "Cannot audit $phase"}
     }
 } finally {

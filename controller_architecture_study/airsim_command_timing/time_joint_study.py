@@ -176,10 +176,13 @@ def prepare_proof(out,full=False):
     if (proof/'replay_freeze.json').exists():return
     vectors,flights=[],[]
     stages=('segment_flights','confirmation','development','formal') if seven else ('technical','development','formal')
+    if seven and (out/'plans/grid_replay.json').exists():
+        stages=(*stages,'quality','guarded','calibrate','equal','segment_design/development','segment_design/formal')
     for name in stages:
         for src in sorted((out/name).glob('*/result.json')):
             raw=read(src)
-            edits=[j for j in raw['requests'] if j.get('time_joint_model') and j['status']=='adopted']
+            edits=[j for j in raw['requests'] if j.get('time_joint_model') and j['status']=='adopted'
+                   and j['inferred_model']!=j['time_joint_model']['before']]
             for j in edits if full else edits[:3]:
                 vectors.append(j['raw237'])
                 flights.append(dict(stage=name,run=src.parent.name,tag=j['tag'],version=raw['trial_id'],
