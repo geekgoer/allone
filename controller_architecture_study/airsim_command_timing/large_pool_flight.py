@@ -10,7 +10,7 @@ from traceback import format_exc
 import numpy as np
 
 from .bend_severity_plan import build
-from .capacity_study import union
+from .capacity_study import api_intervals, union
 from .collision_study import contact_journal
 from .fullroute_plan import gates, reference, write_json
 from .joint18_catalog import RESULTS
@@ -47,6 +47,7 @@ def settings(c,profile,adaptive,dispatch='sigma'):
     cfg=dict(allowed_models=profile.get('allowed_models',list(MODELS)),local_service_us=SERVICE_US,costs=profile['costs'],
              ready_policy='joint18_v1' if adaptive else 'edf',joint_dispatch=dispatch if adaptive else 'edf')
     if 'allowed_models' in profile:cfg['normalizer_model']=profile['default_model']
+    if profile.get('seven_models'):cfg['seven_models']=True
     if adaptive:cfg.update(phase_mse=profile['phase_mse'],price_per_100us=profile['price_per_100us'],bends=c['bends'])
     return cfg
 
@@ -133,7 +134,7 @@ def run_case(out,args,client,name,c,config,profile,adaptive=False,dispatch='sigm
         raw=read(folder/'result.json'); req=raw['requests']
         if any(r['model'] not in allowed or r.get('inferred_model',r['model']) not in allowed for r in req):
             raise RuntimeError(f'{folder} selected forbidden model')
-        intervals=sorted((r['dpu_api_start_ns']//1000,r['dpu_api_end_ns']//1000) for r in req if 'dpu_api_start_ns' in r)
+        intervals=sorted((a//1000,b//1000) for r in req for a,b in api_intervals(r))
         starts=[a for a,b in intervals]; blocked=[]
         for r in req:
             if 'dpu_start_ns' not in r:continue
@@ -285,6 +286,8 @@ if __name__=='__main__':
     client=airsim.MultirotorClient(ip=a.sim_host,port=a.port,timeout_value=8)
     if not client.ping():raise RuntimeError('isolated AirSim not ready')
     profile=read(a.out/'profile/profile.json')
+    if profile.get('seven_models'):
+        a.remote_dir=str(Path(a.binary).parent.as_posix())
     if a.stage=='equal-cost':
         from .large_pool_equal_cost import run
         run(a.out,a,client,profile)

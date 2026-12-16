@@ -162,20 +162,29 @@ def calibrate(out):
 
 def prepare_proof(out,full=False):
     proof=out/('runner_proof_full' if full else 'runner_proof')
-    if full:
+    seven=(out/'runtime/seven_profile.json').exists()
+    if seven:
+        proof.mkdir(exist_ok=True)
+        name='capacity_replay'
+        if not (proof/name).exists():
+            copyfile(out/'runtime'/name,proof/name)
+        (proof/'SHA256SUMS.txt').write_bytes((digest(proof/name)+'  '+name+'\n').encode('ascii'))
+    elif full:
         proof.mkdir(exist_ok=True)
         for name in ('capacity_replay','SHA256SUMS.txt'):
             if not (proof/name).exists():copyfile(out/'runner_proof'/name,proof/name)
     if (proof/'replay_freeze.json').exists():return
     vectors,flights=[],[]
-    for name in ('technical','development','formal'):
+    stages=('segment_flights','confirmation','development','formal') if seven else ('technical','development','formal')
+    for name in stages:
         for src in sorted((out/name).glob('*/result.json')):
             raw=read(src)
             edits=[j for j in raw['requests'] if j.get('time_joint_model') and j['status']=='adopted']
             for j in edits if full else edits[:3]:
                 vectors.append(j['raw237'])
                 flights.append(dict(stage=name,run=src.parent.name,tag=j['tag'],version=raw['trial_id'],
-                    model=j['inferred_model'],original=j['time_joint_model']['before'],output=j['dnn_output']))
+                    model=j['inferred_model'],original=j['time_joint_model']['before'],output=j['dnn_output'],
+                    **({'segment_cut':j.get('segment_cut')} if seven else {})))
     if not vectors:raise ValueError('No adopted flight edits to independently re-run')
     with (proof/'raw237.bin').open('wb') as f:
         np.asarray([len(vectors)],dtype='<u4').tofile(f)

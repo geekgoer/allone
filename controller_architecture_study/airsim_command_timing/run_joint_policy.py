@@ -73,7 +73,15 @@ def score(folder):
         for row in rows:
             model=row.get('time_joint_model')
             if model and model['direct']:
-                r=row['tag']; trace=row['admission_transfer']
+                r=row['tag']
+                pair_target=model.get('pair_target')
+                trace=rows[pair_target-1]['admission_transfer'] if pair_target else row['admission_transfer']
+                if pair_target:
+                    peer=rows[pair_target-1]['time_joint_model']
+                    if (peer.get('pair_donor')!=r or peer['before']!=model['after'] or
+                            peer['after']!=model['before'] or peer['delta_us']!=0 or
+                            planned[pair_target-1]['vehicle']==planned[r-1]['vehicle']):
+                        raise ValueError('invalid same-cost two-aircraft model exchange')
                 if (not trace['installed'] or r in renamed or (r in expected)!=model['was_enabled'] or
                         model['before']!=planned[r-1]['model'] or model['after'] not in cfg['joint18']['allowed_models'] or
                         model['committed_ns']+1_000_000>=row['release_ns']):

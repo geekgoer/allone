@@ -79,8 +79,48 @@ $expected=(Get-FileHash -LiteralPath "$runtime/arm_resources/ps_central_admissio
 $seen=ssh @board "ssh -o BatchMode=yes axu3egb 'sha256sum $binary'"
 if($LASTEXITCODE -or $seen -notlike "$expected *") {throw 'Board executable hash mismatch'}
 $seen | Add-Content -LiteralPath "$out/runtime/board_verify.log"
+if($binary -match '^/home/root/route_b_sched_seven_[A-Za-z0-9]+/ps_central_admission$'){
+    $sevenRoot=Split-Path -Parent $out
+    $queued="$sevenRoot/segmentation/probe_before_flight.txt"
+    if((Test-Path -LiteralPath $queued) -and !(Test-Path -LiteralPath "$sevenRoot/segmentation/probe_summary.json")){
+        $probeBuild=(Get-Content -LiteralPath $queued -Raw).Trim()
+        try{
+            & (Join-Path $PSScriptRoot 'run_seven_segment_probe.ps1') -Output $sevenRoot -VitisDirectory $probeBuild
+        } catch {
+            $_ | Out-String | Set-Content -LiteralPath "$sevenRoot/segmentation/probe_launcher_error.txt"
+            Write-Warning 'Segment probe did not complete. Proceeding with whole-network flights.'
+        }
+    }
+    if((Split-Path -Leaf $out) -eq 'development' -and
+       (Test-Path -LiteralPath "$sevenRoot/segmentation/probe_summary.json") -and
+       (Test-Path -LiteralPath "$sevenRoot/segmentation/flight_build_host.txt") -and
+       !(Test-Path -LiteralPath "$sevenRoot/segmentation/segment_flight_audit.json")){
+        try{
+            & (Join-Path $PSScriptRoot 'run_seven_segment_flights.ps1') -Output $sevenRoot
+        } catch {
+            $_ | Out-String | Set-Content -LiteralPath "$sevenRoot/segmentation/flight_launcher_error.txt"
+            Write-Warning 'Segment flight gate did not pass. Continuing whole-network comparison.'
+        }
+    }
+    $pairPlan="$sevenRoot/segmentation/pair_before_formal.txt"
+    if((Split-Path -Leaf $out) -eq 'formal' -and (Test-Path -LiteralPath $pairPlan) -and
+       !(Test-Path -LiteralPath "$sevenRoot/segmentation/device_pairs.csv")){
+        try{
+            $pairBuild=(Get-Content -LiteralPath $pairPlan -Raw).Trim()
+            & (Join-Path $PSScriptRoot 'run_seven_segment_probe.ps1') -Output $sevenRoot -VitisDirectory $pairBuild -PairReplay
+        } catch {
+            $_ | Out-String | Set-Content -LiteralPath "$sevenRoot/segmentation/pair_launcher_error.txt"
+            Write-Warning 'Pair replay did not complete. Continuing the flight contrast.'
+        }
+    }
+}
 if($Stage -like 'six-*' -and -not (Test-Path -LiteralPath "$out/runtime/goldens_board.json")) {
-    $lines=ssh @board "ssh -o BatchMode=yes axu3egb '$binary --six-model-goldens /home/root/board_package_requant18_release001/golden'"
+    if($binary -match '^/home/root/route_b_sched_seven_[A-Za-z0-9]+/ps_central_admission$'){
+        $goldenRoot=$binary.Substring(0,$binary.LastIndexOf('/'))
+        $lines=ssh @board "ssh -o BatchMode=yes axu3egb '$binary --seven-model-goldens $goldenRoot/golden'"
+    } else {
+        $lines=ssh @board "ssh -o BatchMode=yes axu3egb '$binary --six-model-goldens /home/root/board_package_requant18_release001/golden'"
+    }
     if($LASTEXITCODE){throw 'Board golden test failed'}
     $lines | Set-Content -LiteralPath "$out/runtime/goldens_board.json" -Encoding utf8
 }

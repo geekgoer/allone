@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 
 from .block_reallocation_audit import distribution
+from .capacity_study import api_intervals
 from .fullroute_plan import write_json
 from .gate_risk import gate_frame
 from .gate_risk_audit import emit
@@ -194,7 +195,7 @@ def ready_choices(jobs, receipt, origin_lower, origins, timing, service, episode
             window=[x for x in tail if x['dpu_done_ns']/1000>at-180000]
             def overlap(s,e):
                 return max(0,min(at,e/1000)-max(at-180000,s/1000))
-            api=sum(overlap(x['dpu_api_start_ns'],x['dpu_api_end_ns']) for x in window)
+            api=sum(overlap(a,b) for x in window for a,b in api_intervals(x))
             executor=sum(overlap(x['dpu_start_ns'],x['dpu_done_ns']) for x in window)
             ready_handoff=0.
             waiting_input=0.
@@ -243,14 +244,21 @@ def audit(source,out):
     all_failures=[]; all_gaps=[]; all_choices=[]; all_runs=[]; all_steps=[]; all_withdrawals=[]; all_swaps=[]
     comparison={}
     tally=defaultdict(Counter); dispatch=defaultdict(Counter)
+    seven=False
     for stage in freezes:
-        for plan in read(stage/'gate3_freeze.json')['rows']:
+        frozen=read(stage/'gate3_freeze.json')
+        seven=seven or bool(frozen.get('seven_trials_sha256'))
+        for plan in frozen['rows']:
             folder=stage/plan['id']
             rec=folder/'result.json'
             measure=read(folder/'measurement.json') if (folder/'measurement.json').exists() else {}
             single=dict(stage=stage.name,id=plan['id'],arm=plan['arm'],block=plan['block'],
                         condition=plan['condition'],**{k:measure.get(k) for k in
                           ('finished','contact','timing','min_cm','bend_cm','dpu_us','planned','on_time','wait95_ms')})
+            if seven:
+                single['aircraft']=len(plan['case']['vehicles'])
+                case=plan['case']
+                single['planned_bends']=sum(map(len,case.get('score_spans_m') or case['bends']))
             all_runs.append(single)
             comparison.setdefault((stage.name,plan['block'],plan['condition']),{})[plan['arm']]=(folder,single,measure)
             if not rec.exists() or not (folder/'adoption_audit.json').exists():
@@ -316,8 +324,7 @@ def audit(source,out):
                         first=oracle['first_failed'],hold_tag=oracle['hold_tag'])
             all_gaps.extend(dict(stage=stage.name,**x) for x in gaps)
             complete=sorted((j for j in jobs if 'dpu_start_ns' in j),key=lambda x:x['dpu_start_ns'])
-            intervals=[(x['dpu_api_start_ns']/1000,x['dpu_api_end_ns']/1000) for x in complete
-                       if 'dpu_api_end_ns' in x]
+            intervals=sorted((a/1000,b/1000) for x in complete for a,b in api_intervals(x))
             api_starts=[x[0] for x in intervals]
             max180=max((sum(min(t+180000,b)-a for a,b in intervals[i:bisect_right(api_starts,t+180000)])
                         for i,t in enumerate(api_starts)),default=0.)
@@ -340,7 +347,7 @@ def audit(source,out):
                 expiry_input_reasons={k:sum(j.get('recovery_sample',{}).get(k,0) for j in jobs)
                                       for k in ('empty','timeout','other_version','matching')},
                 max_inter_adoption_ms=max(((b[0]-a[0])/1000 for q in receipts.values() for a,b in zip(q,q[1:])),default=0.))
-            if len(case['vehicles'])==45 and stage.name!='preflight' and source==stage:
+            if (len(case['vehicles'])==45 or frozen.get('seven_trials_sha256')) and stage.name!='preflight' and source==stage:
                 winds=read(folder/'wind.json')
                 tracks=read(folder/'tracks.json')
                 single['wind']=(wind_evidence(winds,dict(Drone2=tracks.get('Drone2',[])),winds['origin_ns'],plan,30)
@@ -373,7 +380,14 @@ def audit(source,out):
     emit(out/'withdrawals.csv',all_withdrawals)
     emit(out/'swaps.csv',all_swaps)
     emit(out/'per_run.csv',all_runs)
-    pairs,contrasts=compare_runs(comparison)
+    contrasts=CONTRASTS
+    if seven:
+        methods={r['arm'] for r in frozen['rows']}
+        contrasts=contrasts+(('I','P'),('I','R'),('R','P'),('P','E'),('L','H'),
+                             ('B','P'),('P','C'),('W','C'),('whole','wait'),('whole','split'),
+                             ('whole','yield'),('wait','yield'),('split','yield'))+tuple(
+            (m,'C') for m in sorted(methods) if m.startswith('A') and len(m)>1)
+    pairs,contrasts=compare_runs(comparison,contrasts,seven)
     emit(out/'pairs.csv',pairs)
     write_json(out/'audit.json',dict(stages=tally,dispatch=dispatch,incidents=all_failures,
         gaps=all_gaps,runs=all_runs,withdrawals=all_withdrawals,swaps=all_swaps,pairs=pairs,contrasts=contrasts,
@@ -385,15 +399,16 @@ CONTRASTS=(('Aeq','Bq'),('Aeq','B1'),('Aeq','B2'),('Aeq','C6'),('Bq','B1'),
            ('A','B'),('A','C'),('B','C'),('A','M'),('S','C'))
 
 
-def compare_runs(comparison):
+def compare_runs(comparison,contrasts=CONTRASTS,actual_size=False):
     pairs=[]
     for (stage,block,weather),arms in comparison.items():
-        for reference,name in CONTRASTS:
+        for reference,name in contrasts:
             if reference not in arms or name not in arms:continue
             _,a,am=arms[reference]
             _,b,bm=arms[name]
             finish=a.get('finished') is True and b.get('finished') is True
-            state=paired(a.get('origin_state',{}),b.get('origin_state',{}),45)
+            size=a['aircraft'] if actual_size else 45
+            state=paired(a.get('origin_state',{}),b.get('origin_state',{}),size)
             wind=compared_wind(a.get('wind',{}),b.get('wind',{}))
             wind_ok=all(r.get('wind',{}).get('valid',False) for r in (a,b))
             pa,pb=({(x['vehicle'],x['bend']):x['equivalent_cm'] for x in m.get('turns',[])
@@ -402,6 +417,7 @@ def compare_runs(comparison):
             row=dict(stage=stage,block=block,condition=weather,reference=reference,arm=name,
                 finished_pair=finish,wind_ok=wind_ok,strict=state['pass_'] and wind_ok and wind is not None and wind<=20,
                 matched_aircraft=len(state['aircraft']),wind_delta_ms=wind,common_bends=len(common),
+                **({'planned_bends':a['planned_bends']} if actual_size else {}),
                 common_bend_cm=float(np.mean([pb[k]-pa[k] for k in common])) if common else None,
                 reference_continuity_gaps=a.get('continuity_gaps'),action_continuity_gaps=b.get('continuity_gaps'),
                 reference_contact=a.get('contact'),action_contact=b.get('contact'),finished_before=a.get('finished'),

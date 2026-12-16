@@ -6,8 +6,11 @@ import shlex
 import subprocess
 
 
-def command_base(nonce):
-    return int.from_bytes(sha256(nonce.encode()).digest()[:5], 'big') << 13
+def command_base(nonce, span=8192):
+    if span not in (8192,16384):
+        raise ValueError('invalid trial command span')
+    count=(1<<53)//span
+    return int.from_bytes(sha256(nonce.encode()).digest()[:5], 'big') % count * span
 
 
 def reconcile(board, journal, trial, origin, base=0):
@@ -17,6 +20,9 @@ def reconcile(board, journal, trial, origin, base=0):
     width = high - low
     if width < 0:
         raise ValueError('inverted clock bracket')
+    span=board.get('trial_command_span',8192)
+    if span not in (8192,16384) or (base and (base%span or base+span>(1<<53))):
+        raise ValueError('invalid trial command namespace')
     by_tag = {j['tag']: j for j in board['requests']}
     expected = defaultdict(set)
     for j in by_tag.values():
@@ -42,7 +48,7 @@ def reconcile(board, journal, trial, origin, base=0):
             adoption = e['adopted_ns'] - origin
             send = r.get('command_send_ns')
             why = []
-            if base and not (0 < tag < 8192):
+            if base and not (0 < tag < span):
                 why.append('wrong_trial_command')
             if not r or r['vehicle'] != vehicle:
                 why.append('unknown_tag_or_wrong_aircraft')
@@ -128,3 +134,22 @@ def failed_trial_fixture():
     else:
         raise AssertionError('wrong handshake admitted')
     print('Rejected late previous-run IDs, early same-run IDs, duplicates and wrong trial origins.')
+
+
+def dense_trial_fixture():
+    origin=10_000_000_000
+    trial='dense'
+    base=command_base(trial,16384)
+    other=command_base('other dense',16384)
+    tag=9600
+    def reply(wire):
+        return dict(id=wire,previous=0,received_ns=origin+3_000_000,taken_ns=origin+4_000_000,
+                    adopted_ns=origin+4_000_000,accepted=True)
+    raw=dict(trial_id=trial,server_origin_ns=origin,clock_offset_ns=[0,1000],trial_command_span=16384,
+             requests=[dict(tag=tag,vehicle='Drone1',release_ns=1_000_000,command_send_ns=2_000_000)])
+    journal={'Drone1':dict(vehicle='Drone1',enabled=True,events=[reply(base+tag),reply(other+tag)])}
+    evidence,issues=reconcile(raw,journal,trial,origin,base)
+    assert [row['id'] for row in evidence['Drone1']['events']]==[tag]
+    assert len(issues)==1 and issues[0]['reason'].startswith('wrong_trial_command')
+    assert (base+16383)<(1<<53)
+    print('Wide namespace accepted tag 9600 and rejected an adjacent-trial command.')

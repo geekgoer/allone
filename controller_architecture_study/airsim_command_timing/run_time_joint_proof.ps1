@@ -18,11 +18,13 @@ try {
     $rt="$out/runtime"
     $build=(Get-Content "$rt/build_host_path.txt" -Raw).Trim()
     $bin=(Get-Content "$rt/board_binary.txt" -Raw).Trim()
-    if($build -notmatch '^/tmp/tcs_joint18_resources_[A-Za-z0-9]+$' -or
-       $bin -notmatch '^/home/root/route_b_sched_slack_[A-Za-z0-9]+/ps_central_admission$'){throw 'Unexpected local deployment'}
+    $seven=Test-Path -LiteralPath "$rt/seven_profile.json"
+    $buildPattern=if($seven){'^/tmp/route_b_seven_[A-Za-z0-9]+$'}else{'^/tmp/tcs_joint18_resources_[A-Za-z0-9]+$'}
+    $boardPattern=if($seven){'^/home/root/route_b_sched_seven_[A-Za-z0-9]+/ps_central_admission$'}else{'^/home/root/route_b_sched_slack_[A-Za-z0-9]+/ps_central_admission$'}
+    if($build -notmatch $buildPattern -or $bin -notmatch $boardPattern){throw 'Unexpected local deployment'}
     $dir=$bin.Substring(0,$bin.LastIndexOf('/'))
     $hop=@('-o','BatchMode=yes','-b','192.168.125.1','-o','ConnectTimeout=5','vitis-vm')
-    if(!(Test-Path "$rt/mixed_arm_test.log")){
+    if(!$seven -and !(Test-Path "$rt/mixed_arm_test.log")){
         ssh @hop "cd $build && scp -p -o BatchMode=yes time_joint_mixed_arm axu3egb:$dir/ && ssh -o BatchMode=yes axu3egb '$dir/time_joint_mixed_arm'" |
             Tee-Object -FilePath "$rt/mixed_arm_test.log"
         if($LASTEXITCODE){throw 'Mixed calendar ARM regression failed'}

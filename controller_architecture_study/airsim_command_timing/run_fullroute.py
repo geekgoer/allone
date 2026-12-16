@@ -193,7 +193,10 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
         if not trial_id:
             raise ValueError('isolated flight needs a trial identifier')
         isolated_process(args,folder)
-        cfg['trial_command_base']=command_base(trial_id)
+        span=16384 if joint18 and joint18.get('seven_models') and len(calendar)>=8192 else 8192
+        cfg['trial_command_base']=command_base(trial_id,span)
+        if span!=8192:
+            cfg['trial_command_span']=span
     if synchronized:
         cfg.update(speed_study=True,route_finish_ms=case['route_finish_ms'])
     if wind is not None or synchronized:

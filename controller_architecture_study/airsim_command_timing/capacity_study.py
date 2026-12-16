@@ -34,6 +34,15 @@ def peak_window(times, weights, window):
     return dict(start_us=int(times[i]),demand_us=int(costs[i]),load=float(costs[i]/window))
 
 
+def api_intervals(job):
+    if 'dpu_segments' in job:
+        return [(p['api_start_ns'],p['api_end_ns']) for p in job['dpu_segments']
+                if p['api_start_ns'] and p['api_end_ns']>p['api_start_ns']]
+    if 'dpu_api_start_ns' in job:
+        return [(job['dpu_api_start_ns'],job['dpu_api_end_ns'])]
+    return []
+
+
 def union(intervals,start,end):
     stop=start
     use=0

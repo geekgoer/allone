@@ -163,7 +163,7 @@ def evaluate(folder,out,verify=False):
         board,wire,start,cfg=(read(trial/f'{k}.json') for k in ('result','adoption_wire','start_clock','config'))
         marker=read(folder/'positions'/f'{run["id"]}.json')
         if not marker['nonce']==start['trial_id']==cfg['trial_id'] or (
-                cfg['trial_command_base']!=command_base(marker['nonce'])):
+                cfg['trial_command_base']!=command_base(marker['nonce'],cfg.get('trial_command_span',8192))):
             raise ValueError('trial namespace differs from first-run marker')
         good,bad=reconcile(board,wire,marker['nonce'],start['release_origin_ns'],cfg['trial_command_base'])
         if read(trial/'adoption_audit.json')!=good:

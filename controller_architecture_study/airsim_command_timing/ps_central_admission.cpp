@@ -23,6 +23,13 @@
 #include <stdexcept>
 #include <thread>
 #include <vector>
+#ifdef FALCON_SEVEN_SEGMENTS
+#include "seven_segment/split_dpu.hpp"
+#include "seven_segment/yield_policy.hpp"
+namespace segment {
+#include "cut_specs.inc"
+}
+#endif
 #ifdef FALCON_DUEL
 #include <atomic>
 #include <dnndk/dnndk.h>
@@ -1175,10 +1182,17 @@ Json run_full_route(rpc::client& rpc, const Json& config, const Json& spec, psdp
             {"requests",rows},{"dpu",dpu.identity()},{"dpu_us",spent},{"order_probe",probe},
             {"period_observation",observation},{"joint18_mode",evaluation},{"joint18_decisions",joint_decisions}};
 }
-Json model_goldens(const std::string& directory, bool six_models=false) {
-    psdpu::LocalDpu dpu(six_models ? "" : study_pool);
+#ifdef FALCON_SEVEN_MODELS
+constexpr auto resident_wire_tag="6d2e8616f7f8bc1c";
+#else
+constexpr auto resident_wire_tag="9253dd1fc87f8d7f";
+#endif
+Json model_goldens(const std::string& directory, bool six_models=false, bool seven_models=false) {
+    psdpu::LocalDpu dpu(six_models || seven_models ? "" : study_pool);
     const auto identity=dpu.identity();
-    require(identity.at("wire_tag_hex")=="9253dd1fc87f8d7f","wrong resident model release");
+    require(identity.at("wire_tag_hex")==resident_wire_tag,"wrong resident model release");
+    require(!seven_models || (identity.at("models").size()==7 && identity.at("wire_tag_hex")=="6d2e8616f7f8bc1c"),
+            "seven-model golden test needs the seven-model build");
     Json result=Json::array();
     for (const auto& model:identity.at("models")) {
         const auto name=model.at("model").get<std::string>();
@@ -1218,6 +1232,10 @@ int main(int argc,char** argv) {
             std::cout<<model_goldens(argv[2],true).dump()<<'\n';
             return 0;
         }
+        if (argc==3 && std::string(argv[1])=="--seven-model-goldens") {
+            std::cout<<model_goldens(argv[2],false,true).dump()<<'\n';
+            return 0;
+        }
         const bool model_tables=argc==2 && std::string(argv[1])=="--whole-model-calendars";
         if (model_tables || (argc==2 && std::string(argv[1])=="--whole-bend-calendars")) {
             Json cfg={{"anchor_ms",3960},{"period_ms",180},{"model",5}};
@@ -1255,7 +1273,7 @@ int main(int argc,char** argv) {
         rpc::client rpc(argv[1],static_cast<std::uint16_t>(port));
         rpc.set_timeout(50);
         psdpu::LocalDpu dpu(joint18_mode ? "" : model_study ? study_pool : standard_pool);
-        require(dpu.identity().at("wire_tag_hex")=="9253dd1fc87f8d7f","wrong resident model release");
+        require(dpu.identity().at("wire_tag_hex")==resident_wire_tag,"wrong resident model release");
         std::cout << "{\"ready\":true}" << std::endl;
         std::string go;
         require(bool(std::getline(std::cin,go)) && (go=="GO" || go.compare(0,3,"GO ")==0),
