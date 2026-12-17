@@ -56,7 +56,7 @@ class PlanningStarts {
 public:
     PlanningStarts(unsigned short_limit,unsigned long_limit,unsigned parallel)
         : short_limit_(short_limit),long_limit_(long_limit),parallel_(parallel) {}
-    bool acquire(Time t) {
+    const char* reject(Time t) {
         while (!starts_.empty() && starts_.front()<=t-100000) starts_.pop_front();
         while (!finished_.empty() && finished_.front().first<=t-100000) finished_.pop_front();
         Time short_lock=0,long_lock=0;
@@ -65,8 +65,13 @@ public:
             if (v.first>t-45000) short_lock+=v.second;
         }
         const auto in_short=starts_.end()-std::upper_bound(starts_.begin(),starts_.end(),t-45000);
-        if (in_flight_>=parallel_ || starts_.size()>=long_limit_ ||
-            in_short>=short_limit_ || short_lock>=3500 || long_lock>=7000) return false;
+        if (in_flight_>=parallel_) return "parallel";
+        if (starts_.size()>=long_limit_ || in_short>=short_limit_) return "start_count";
+        if (short_lock>=3500 || long_lock>=7000) return "lock_time";
+        return nullptr;
+    }
+    bool acquire(Time t) {
+        if (reject(t)) return false;
         ++in_flight_;
         starts_.push_back(t);
         return true;

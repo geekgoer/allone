@@ -45,6 +45,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     const bool hetero_grid=continuity.value("hetero_grid",false);
     const bool window_guard=continuity.value("online_windows",false);
     const bool limit_planning=continuity.value("limited_planning",false);
+    const bool lite=continuity.value("risk_lite",false);
     const bool transfer_shadow=continuity.value("transfer_shadow",false);
     const int midpoint_ms=continuity.value("midpoint_ms",90);
     const auto recovery_mode=continuity.value("mode",std::string());
@@ -95,6 +96,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     require((base19 && seven_models && time_joint && (midpoint_ms==65 || midpoint_ms==75 || midpoint_ms==90))
             || (!base19 && midpoint_ms==90),"invalid base 19 grid");
     require(base19 || !(hetero_grid || window_guard || limit_planning || transfer_shadow),"invalid rolling guard mode");
+    require(!lite || (base19 && window_guard && limit_planning && !time_joint_order),"invalid risk-lite policy");
     require(!risk || calendar,"gate risk requires the fixed-order calendar");
     require(!calendar || six_models || seven_models,"fixed-order calendar requires a supported model menu");
     const bool rotate=settings.count("rate_quota")!=0;
@@ -410,6 +412,8 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         std::vector<int> upgrades;
     };
     std::vector<Transfer> transfers;
+    std::vector<std::vector<unsigned>> lite_peers;
+    std::vector<std::uint8_t> lite_installed(names.size(),0);
     std::vector<std::vector<std::pair<unsigned,unsigned>>> transfer_events(jobs.size());
     std::vector<std::uint8_t> editable_at_release(jobs.size(),0);
     // Different aircraft read different entries after leaving the calendar
@@ -462,6 +466,46 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             });
         }
     }
+    struct LiteState {f::Vec3 position{}, velocity{}; Ns stamp=0,visible=0; std::uint64_t version=0; bool matches=false;};
+    struct Estimate {double m=0, e=0, slope=0, lead=0; bool valid=false;};
+    std::vector<f::Reference> lite_gates;
+    if (lite) {
+        require(transfers.size()<=2*names.size(),"risk-lite permits two midpoints per aircraft");
+        for (unsigned i=0;i<names.size();++i)
+            lite_gates.push_back(guides[i].evaluate(continuity.at("gate3_time_s").at(i).get<double>()));
+        lite_peers.resize(transfers.size());
+        for (unsigned i=0;i<transfers.size();++i) {
+            const auto& t=transfers[i];
+            const auto& w=jobs[t.receiver];
+            require(w.recovery_extra && !w.active && w.model==19 && t.members.size()==1 && t.upgrades.empty(),
+                    "risk-lite needs an unopened model-19 midpoint");
+            for (unsigned j=0;j<transfers.size();++j)
+                if (jobs[transfers[j].receiver].owner!=w.owner &&
+                    std::abs(transfers[j].freeze-t.freeze)<=20*ms) lite_peers[i].push_back(j);
+        }
+    }
+    const double lite_half=continuity.value("half_width_m",.4);
+    const auto lite_state=[&](const TransferState& s,unsigned owner) -> LiteState {
+        return {s.state.position,s.state.velocity,clock.earliest(s.state.stamp),s.visible,s.state.id,
+                s.state.adopted && s.state.id==matched_versions[owner]};
+    };
+    const auto lite_estimate=[&](const LiteState& s,const Work& w,Ns at) -> Estimate {
+        if (!s.visible || s.visible>at || s.stamp>at || at-s.stamp>freshness || s.velocity[0]<=.5) return {};
+        const auto& gate=lite_gates[w.owner];
+        const double yaw=std::atan2(gate.velocity[1],gate.velocity[0]);
+        const double nx=std::cos(yaw), ny=std::sin(yaw);
+        const double vn=nx*s.velocity[0]+ny*s.velocity[1];
+        if (vn<=1.) return {};
+        const auto progress=std::max(0.,(s.position[0]-start_x[w.owner])/forward[w.owner]);
+        const auto ref=guides[w.owner].evaluate(progress);
+        const double tau=(nx*(gate.position[0]-s.position[0])+ny*(gate.position[1]-s.position[1]))/vn;
+        const double e=nx*(s.position[1]-ref.position[1]);
+        const double slope=nx*(s.velocity[1]-ref.velocity[1]*s.velocity[0]/forward[w.owner]);
+        const double h=std::max(0.,std::min(.25,tau));
+        const double lead=tau-double(w.release+55*ms-s.stamp)/1e9;
+        return {lite_half-std::max(std::abs(e),std::abs(e+h*slope)),e,slope,lead,true};
+    };
+    const auto lite_eligible=[](Estimate z) {return z.valid && z.lead>=.10 && z.lead<=.65 && z.e*z.slope>0.;};
     const auto resolve_transfer=[&](Transfer& t,Ns locked_at,std::unique_lock<std::mutex>* planner_lock=nullptr) {
         t.decided=true;
         const auto started=now();
@@ -475,13 +519,13 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         const double half_width=continuity.value("half_width_m",.4);
         const double noise=continuity.value("noise_m",.015), floor=continuity.value("floor_m",.18);
         const auto& gate_times=continuity.at("gate3_time_s");
-        struct Estimate {double m=0, e=0, slope=0, lead=0; bool valid=false;};
         const auto infer=[&](unsigned m) -> Estimate {
             const auto& s=t.states[m];
             const auto& w=jobs[t.members[m]];
             if (!s.visible || s.visible>started || s.state.id!=matched_versions[w.owner] ||
                 clock.latest(s.state.stamp)>s.visible || started-clock.earliest(s.state.stamp)>freshness ||
                 !s.state.adopted || s.state.velocity[0]<=.5) return {};
+            if (lite) return lite_estimate(lite_state(s,w.owner),w,started);
             const double progress=std::max(0.,(s.state.position[0]-start_x[w.owner])/forward[w.owner]);
             const auto& guide=guides[w.owner];
             const auto at=guide.evaluate(progress);
@@ -508,7 +552,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         const auto rz=infer(0);
         const auto was_enabled=target.active;
         const auto old_model=target.model;
-        const bool risky=rz.valid && rz.lead>=.10 && rz.lead<=.65 && rz.e*rz.slope>0.;
+        const bool risky=lite_eligible(rz);
         const bool model_useful=risky && rz.m<half_width-.03 &&
             (!seven_models || (std::abs(rz.e)>=.08 && std::abs(rz.slope)>=.08));
         bool needed_donor=false;
@@ -1263,6 +1307,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                 const auto began=now();
                 if (limit_planning) {
                     std::unique_lock<std::mutex> lock(mutex);
+                    const auto entry_locked=now();
                     const auto missing_urgency=[&] {
                         for (const auto* q:ready) if (q && !q->recovery_extra &&
                             q->cutoff<=now()+delivery_ns+(q->service+2000)*1000) return true;
@@ -1273,12 +1318,59 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                             at-clock.earliest(s.state.stamp)<=freshness;
                     };
                     const char* skip=nullptr;
-                    if (!version || unconfirmed || now()>=group.freeze) skip="unavailable_version";
+                    Ns screening_lock_us=0,screening_cpu_us=0;
+                    if (lite) {
+                        std::array<std::pair<unsigned,LiteState>,96> candidates{};
+                        unsigned n=0;
+                        const auto own=lite_state(recent_state[plane],plane);
+                        for (const auto peer:lite_peers[pair.first]) {
+                            const auto& t=transfers[peer];
+                            const auto owner=jobs[t.receiver].owner;
+                            if (!t.decided && !lite_installed[owner] && began<t.freeze)
+                                candidates[n++]={peer,lite_state(recent_state[owner],owner)};
+                        }
+                        screening_lock_us=(now()-entry_locked)/1000;
+                        lock.unlock();
+                        const auto screened=now();
+                        const auto z=lite_estimate(own,w,began);
+                        const auto order=[](Estimate risk,Ns freeze) {
+                            return std::make_tuple(std::floor(risk.m/.015),-std::abs(risk.slope),freeze);
+                        };
+                        const auto rank=order(z,group.freeze);
+                        unsigned better=0;
+                        for (unsigned j=0;j<n;++j) {
+                            const auto& peer=transfers[candidates[j].first];
+                            const auto risk=lite_estimate(candidates[j].second,jobs[peer.receiver],began);
+                            better+=lite_eligible(risk) && order(risk,peer.freeze)<rank;
+                        }
+                        screening_cpu_us=(now()-screened)/1000;
+                        lock.lock();
+                        if (lite_installed[plane]) skip="aircraft_already_served";
+                        else if (!z.valid) skip="screen_missing_state";
+                        else if (!lite_eligible(z)) skip="screen_no_response";
+                        else if (better>=2) skip="screen_rank";
+                        w.log["risk_lite"]={{"rank",better+1},{"peers",n},{"margin_m",z.m},
+                            {"lead_s",z.lead},{"outward_mps",z.e*z.slope>0. ? std::abs(z.slope) : 0.},
+                            {"state_age_us",own.visible ? (began-own.stamp)/1000 : -1},
+                            {"state_visible_ns",own.visible ? relative(own.visible) : 0},
+                            {"state_version_matched",own.matches},
+                            {"cpu_us",screening_cpu_us},{"lock_us",screening_lock_us},
+                            {"model20_22_shadow",lite_eligible(z) && std::abs(z.e)>=.08 && std::abs(z.slope)>=.08}};
+                    }
+                    const char* limit_reason=nullptr;
+                    if (skip) {}
+                    else if (!version || unconfirmed || now()>=group.freeze) skip="unavailable_version";
                     else if (missing_urgency()) skip="basis_first";
-                    else if (!planner.acquire(relative(now())/1000)) skip="planning_window";
+                    else {
+                        const auto t=relative(now())/1000;
+                        limit_reason=planner.reject(t);
+                        if (limit_reason) skip="planning_window";
+                        else planner.acquire(t);
+                    }
                     if (skip) {
                         group.decided=true;
                         w.log["plan_start"]={{"status",skip},{"at_ns",relative(began)}};
+                        if (limit_reason) w.log["plan_start"]["limit_reason"]=limit_reason;
                         continue;
                     }
                     auto cached=recent_state[plane];
@@ -1306,7 +1398,8 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                     Ns held_us=0;
                     if (!protect && group.states[0].visible) held_us=resolve_transfer(group,lock_wait,&lock);
                     else group.decided=true;
-                    planner.release(relative(now())/1000,held_us);
+                    if (lite && w.active) lite_installed[plane]=1;
+                    planner.release(relative(now())/1000,held_us+screening_lock_us);
                     lock.unlock();
                     w.log["plan_start"]={{"status",protect ? "basis_first" :
                         group.states[0].visible ? "checked" : "no_matching_state"},

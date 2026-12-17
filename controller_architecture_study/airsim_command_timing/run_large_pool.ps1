@@ -11,6 +11,9 @@ $ErrorActionPreference='Stop'
 Set-Location -LiteralPath (Join-Path $PSScriptRoot '../..')
 $out=(Resolve-Path -LiteralPath $Output).Path
 $runtime="$out/runtime"
+if($Stage -eq 'six-gate-risk' -and (Test-Path -LiteralPath "$runtime/pause_before_next_launch.txt")){
+    throw (Get-Content -Raw -LiteralPath "$runtime/pause_before_next_launch.txt")
+}
 if($Stage -eq 'equal-cost') {
     $frozen=(Resolve-Path -LiteralPath 'controller_architecture_study/results/central_large_pool_20261210_001').Path
     $runtime="$frozen/runtime"
