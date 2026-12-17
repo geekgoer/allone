@@ -167,20 +167,27 @@ def fixed_choice(out):
         if row['arm'] not in all_fixed:
             continue
         p=folder/row['id']/'measurement.json'
-        if not p.is_file():
-            raise ValueError(f'Development baseline has no first-run record: {p}')
-        measures[row['arm']].append(read(p))
+        if p.is_file():
+            measures[row['arm']].append(read(p))
+        else:
+            position=folder/'positions'/f"{row['id']}.json"
+            if not position.is_file() or read(position)['state'] not in ('failed','not_admitted','interrupted'):
+                raise ValueError(f'Development baseline has no completed first attempt: {p}')
+            measures[row['arm']].append(dict(finished=False,timing=False,contact=None))
     for arm in all_fixed:
         first=measures[arm]
         qualified=[r for r in first if r['finished'] and r['contact'] is False and r['timing']]
         cost=sum(r['dpu_us'] for r in qualified)/len(qualified) if qualified else float('inf')
+        margins=[r['min_cm'] for r in qualified if r.get('min_cm') is not None]
+        bends=[r['bend_cm'] for r in qualified if r.get('bend_cm') is not None]
         result=(-sum(r['finished'] and r['contact'] is False for r in first)/len(first),
                 -sum(bool(r['timing']) for r in first)/len(first),abs(cost/11_840_000-1)>.03,
-                -sum(r['min_cm'] for r in qualified)/len(qualified) if qualified else 999.,
-                sum(r['bend_cm'] for r in qualified)/len(qualified) if qualified else 999.,
+                -sum(margins)/len(margins) if margins else None,
+                sum(bends)/len(bends) if bends and len(bends)==len(qualified) else None,
                 cost if qualified else None,arm)
         results.append(result)
-    return min(results,key=lambda r:(*r[:5],r[5] if r[5] is not None else float('inf'),r[6]))[-1],results
+    rank=lambda r: (*r[:3],*(float('inf') if x is None else x for x in r[3:6]),r[6])
+    return min(results,key=rank)[-1],results
 
 
 def write(out, stage, *, draft=False):
