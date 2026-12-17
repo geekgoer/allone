@@ -7,14 +7,53 @@ from pathlib import Path
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
+from matplotlib.colors import ListedColormap
 from matplotlib.font_manager import FontProperties
+from matplotlib.patches import Patch
 
 from .run_fullroute import read
 
 
-def figure(out):
+def paired_figure(source,folder):
+    path=source/'hetero_width_pairs.csv'
+    if not path.is_file():
+        return
+    labels=(('other_or_unknown','#e3e7ea','其他或未知'),
+            ('both_clean_finished','#309587','两组无接触完赛'),('both_contact','#7a5151','两组接触'),
+            ('only_A_contact','#4377b4','只有固定组接触'),('only_C_contact','#da8731','只有在线组接触'))
+    with path.open(encoding='utf-8-sig',newline='') as stream:
+        records={(r['stage'],int(r['block']),r['condition']=='calm'):r for r in csv.DictReader(stream)}
+    if not records:
+        return
+    widths=('narrow','middle','wide')
+    sizes={r['stage']:f'{float(r["width_m"])*100:g} 厘米' for r in records.values()}
+    colors=['#ffffff',*(c for _,c,_ in labels)]
+    indices={v:i for i,(v,_,_) in enumerate(labels,1)}
+    fig,axes=plt.subplots(2,1,figsize=(11,5.8),layout='constrained')
+    for ax,calm in zip(axes,(True,False)):
+        grid=[]
+        for stage in widths:
+            layer=[records.get((stage,i,calm),{}) for i in range(1,7)]
+            grid.append([indices[p['outcome']] if p.get('both_attempted')=='True' else 0 for p in layer])
+        ax.imshow(grid,cmap=ListedColormap(colors),vmin=-.5,vmax=len(colors)-.5,aspect='auto')
+        ax.set(title='无风' if calm else '阵风',xticks=range(6),xticklabels=range(1,7),yticks=range(3),
+               yticklabels=[sizes.get(stage,'待测') for stage in widths])
+        ax.set_xticks([i-.5 for i in range(7)],minor=True)
+        ax.set_yticks([i-.5 for i in range(4)],minor=True)
+        ax.grid(which='minor',color='white',linewidth=2)
+        ax.tick_params(which='minor',bottom=False,left=False)
+    axes[-1].set_xlabel('预先冻结的布局编号')
+    axes[-1].legend(handles=[Patch(facecolor=c,label=t) for _,c,t in labels],
+                    loc='upper center',bbox_to_anchor=(.5,-.28),ncol=len(labels),frameon=False)
+    fig.suptitle('每格一对 45 机首跑，固定 A 与在线 C',fontsize=15)
+    fig.savefig(folder/'03_各布局配对结果.png',dpi=220)
+    plt.close(fig)
+
+
+def figure(out,*,verify=False):
     folder=out/'figures'
     folder.mkdir(exist_ok=True)
+    source=out/('recompute' if verify else 'analysis')
     font=FontProperties(fname='C:/Windows/Fonts/msyh.ttc')
     plt.rcParams['font.family']=[font.get_name()]
     fig,(left,right)=plt.subplots(1,2,figsize=(13.8,4.7),layout='constrained')
@@ -25,7 +64,7 @@ def figure(out):
               xlabel='第三门内口比窄门基准增加（厘米）',ylabel='估计可容纳整队轨迹的比例',ylim=(-.04,1.08))
     right.text(.97,.10,'固定旧轨迹，未重新飞行',transform=right.transAxes,ha='right',color='#435b68')
     points=defaultdict(list)
-    file=out/'analysis/hetero_first_runs.csv'
+    file=source/'hetero_first_runs.csv'
     if file.exists():
         with file.open(encoding='utf-8-sig',newline='') as stream:
             for q in csv.DictReader(stream):
@@ -60,7 +99,8 @@ def figure(out):
         axis.spines[['top','right']].set_visible(False)
     fig.savefig(folder/'01_第三门宽与结果.png',dpi=220)
     plt.close(fig)
-    action_file=out/'analysis/technical/actions.csv'
+    paired_figure(source,folder)
+    action_file=source/'technical/actions.csv'
     if not action_file.is_file():
         return
     with action_file.open(encoding='utf-8-sig',newline='') as stream:
@@ -88,4 +128,6 @@ def figure(out):
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('out',type=Path)
-    figure(parser.parse_args().out)
+    parser.add_argument('--verify',action='store_true',help='Plot the independently recomputed outcomes')
+    options=parser.parse_args()
+    figure(options.out,verify=options.verify)

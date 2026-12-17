@@ -5,7 +5,8 @@ param([Parameter(Mandatory=$true)][string]$Output,
       [switch]$Gust45Continue,
       [ValidateRange(15,360)][int]$StartupSeconds=50,
       [ValidateRange(0,24)][int]$MaxNewTrials=0,
-      [ValidateRange(0,20)][double]$MemoryFloorGiB=0)
+      [ValidateRange(0,20)][double]$MemoryFloorGiB=0,
+      [ValidateRange(0,20)][double]$CommitFloorGiB=0)
 $ErrorActionPreference='Stop'
 Set-Location -LiteralPath (Join-Path $PSScriptRoot '../..')
 $out=(Resolve-Path -LiteralPath $Output).Path
@@ -22,6 +23,7 @@ $board=@('-o','BatchMode=yes','-b','192.168.125.1','-o','ConnectTimeout=5','viti
 $flyOptions=@()
 if($MaxNewTrials){$flyOptions+=@('--max-new-trials',$MaxNewTrials)}
 if($MemoryFloorGiB){$flyOptions+=@('--memory-floor-gib',$MemoryFloorGiB.ToString([Globalization.CultureInfo]::InvariantCulture))}
+if($CommitFloorGiB){$flyOptions+=@('--commit-floor-gib',$CommitFloorGiB.ToString([Globalization.CultureInfo]::InvariantCulture))}
 if($Gust45Continue) {
     if($Stage -ne 'six-gust45'){throw 'Gust45Continue requires six-gust45'}
     $flyOptions+=@('--gust45-continue')

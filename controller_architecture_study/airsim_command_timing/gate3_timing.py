@@ -203,24 +203,29 @@ def campaign(out,args,client,profile):
         raise ValueError('frozen timing profile changed')
     limit=getattr(args,'max_new_trials',0)
     memory_floor=getattr(args,'memory_floor_gib',0)
+    commit_floor=getattr(args,'commit_floor_gib',0) or memory_floor
     attempted=0
     first=[]
     def record_memory(row,phase):
         physical,commit=windows_memory()
-        status=dict(trial=row['id'],phase=phase,physical_gib=physical/2**30,commit_gib=commit/2**30)
+        status=dict(trial=row['id'],phase=phase,physical_gib=physical/2**30,commit_gib=commit/2**30,
+                    physical_floor_gib=memory_floor,commit_floor_gib=commit_floor)
         with (out/'runtime/memory.jsonl').open('a',encoding='utf-8') as journal:
             journal.write(json.dumps(status)+'\n')
-        return min(physical,commit)/2**30
+        return status
 
     for k,row in enumerate(rows,1):
         pending=not ((out/'positions'/f"{row['id']}.json").exists() or (out/row['id']).exists())
         if pending and limit and attempted>=limit:
             return
-        if pending and memory_floor and record_memory(row,'before')<memory_floor:
-            raise MemoryError(f'Available RAM or commit below {memory_floor} GiB before {row["id"]}; the trial was not started')
+        if pending and (memory_floor or commit_floor):
+            available=record_memory(row,'before')
+            if available['physical_gib']<memory_floor or available['commit_gib']<commit_floor:
+                raise MemoryError(f'Below {memory_floor} GiB RAM or {commit_floor} GiB commit before '
+                                  f'{row["id"]}; the trial was not started')
         fly_row(out,args,client,profile,row)
         attempted+=int(pending)
-        if pending and memory_floor:
+        if pending and (memory_floor or commit_floor):
             record_memory(row,'after')
         if frozen.get('block_reallocation') and k<=18:
             first.append(row)

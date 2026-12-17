@@ -44,12 +44,14 @@ def freeze(out):
                           sources={str(p): digest(p) for p in (phase_file,route_file)}))
 
 
-def score(folder):
-    raw, cfg = read(folder/'result.json'), read(folder/'config.json')
+def score(folder, *, raw=None, cfg=None, tracks=None):
+    raw = read(folder/'result.json') if raw is None else raw
+    cfg = read(folder/'config.json') if cfg is None else cfg
     case, rows = cfg['case'], raw['requests']
     if raw.get('ready_policy')!=cfg['joint18'].get('ready_policy','edf'):
         raise ValueError('wrong dispatcher in board result')
-    audit, tracks = read(folder/'adoption_audit.json'), read(folder/'tracks.json')
+    audit = read(folder/'adoption_audit.json')
+    tracks = read(folder/'tracks.json') if tracks is None else tracks
     planned = cfg['jobs']
     if len(rows) != len(planned):
         raise ValueError('incomplete reservation log')

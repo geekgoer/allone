@@ -2,6 +2,7 @@ param([Parameter(Mandatory=$true)][string]$Output,
       [ValidateSet('calibrate','technical','development','middle','narrow','wide','middle_ref')]
       [string[]]$Stages=@('calibrate','technical','development','middle','narrow','wide','middle_ref'),
       [ValidateRange(1,8)][int]$TrialsPerAirSim=4,
+      [ValidateRange(4,20)][double]$CommitFloorGiB=6,
       [switch]$VerifyOnly)
 $ErrorActionPreference='Stop'
 Set-Location -LiteralPath (Join-Path $PSScriptRoot '../..')
@@ -26,7 +27,7 @@ if($VerifyOnly){
         Invoke-Module hetero_trials @($stage,'--out',$out,'--draft')
     }
     Invoke-Module hetero_audit @($out,'--verify')
-    & 'D:/anaconda/python.exe' -m "$pkg.hetero_figures" $out
+    & 'D:/anaconda/python.exe' -m "$pkg.hetero_figures" $out --verify
     if($LASTEXITCODE){throw 'Could not regenerate the width figure'}
     $raw=@(foreach($stage in 'technical','development','middle','narrow','wide','middle_ref'){
         if(Test-Path -LiteralPath "$out/$stage"){Get-ChildItem -LiteralPath "$out/$stage" -File -Recurse}
@@ -109,7 +110,7 @@ try {
         $complete="$folder/runtime/ordered_batch_complete.json"
         while(!(Test-Path -LiteralPath $complete)){
             & "$PSScriptRoot/run_large_pool.ps1" -Output $folder -Stage six-gate-risk -VitisBridge `
-                -StartupSeconds 240 -MaxNewTrials $TrialsPerAirSim -MemoryFloorGiB 6
+                -StartupSeconds 240 -MaxNewTrials $TrialsPerAirSim -MemoryFloorGiB 6 -CommitFloorGiB $CommitFloorGiB
         }
         Invoke-Module hetero_audit @($out)
         if($stage -eq 'technical' -and !(Test-Path -LiteralPath "$rt/technical_qualified.json")){

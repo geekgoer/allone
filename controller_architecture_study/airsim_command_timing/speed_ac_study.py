@@ -167,10 +167,13 @@ def freeze_equal_time(parent,out,k):
     write_json(path,original)
 
 
-def flight_score(path,case,costs):
+def flight_score(path,case,costs,*,raw_data=None):
     if not all((path/f).is_file() for f in ('result.json','adoption_audit.json','tracks.json','contact.json')):
         return dict(finished=False,timing=False,contact=None,error=read(path/'failure.json') if (path/'failure.json').exists() else 'missing files')
-    result=score(path); raw_data=read(path/'result.json'); tracks=read(path/'tracks.json')
+    raw_data=read(path/'result.json') if raw_data is None else raw_data
+    cfg=read(path/'config.json')
+    tracks=read(path/'tracks.json')
+    result=score(path,raw=raw_data,cfg=cfg,tracks=tracks)
     origin=raw_data['server_origin_ns']; vehicles=case.get('vehicles',VEHICLES)
     first_sim={v:next((r['sim_ns'] for r in tracks.get(v,[]) if r['host_ns']>=origin-15_000_000),None) for v in vehicles}
     events=[e for e in read(path/'contact.json')['events'] if first_sim.get(e['vehicle']) is not None
@@ -196,7 +199,7 @@ def flight_score(path,case,costs):
     inferred=[j for j in raw_data['requests'] if 'dpu_run_us' in j]
     waits=[(j['dpu_start_ns']-j['ready_ns'])/1e6 for j in inferred]
     decisions=[r['joint_decision']['decision_us'] for r in raw_data['requests'] if 'joint_decision' in r]
-    deadline_ms=read(path/'config.json')['deadline_ms']
+    deadline_ms=cfg['deadline_ms']
     slack=[(min(j['cutoff_ns'],j['release_ns']+deadline_ms*1e6)-j['adoption_upper_ns'])/1e6 for j in inferred
            if j.get('status')=='adopted' and 'adoption_upper_ns' in j]
     unknown_contact=any(r['collision'] for v,lane in tracks.items() for r in lane if v in vehicles and r['host_ns']>=origin)

@@ -2,10 +2,12 @@
 import argparse
 from collections import Counter, defaultdict
 import csv
-from itertools import product
+from itertools import product, zip_longest
+import json
 from pathlib import Path
 from statistics import mean, median
 
+from .admission_trial_identity import reconcile
 from .fullroute_plan import write_json
 from .frozen_schedule import open_schedule
 from .gate_risk_audit import emit
@@ -57,6 +59,36 @@ def runtime(path,contract=None):
         peak45_dispatch_api_us=peak(45),peak100_dispatch_api_us=peak(100))
 
 
+def named_contact_after_board_exit(raw,state,score):
+    failure=score.get('error')
+    if score.get('contact') is not None or not isinstance(failure,dict) or 'board command exited' not in failure.get('error',''):
+        return []
+    files=('board.stdout','config.json','start_clock.json','adoption_wire.json','tracks.json','contact.json','gates.json')
+    if not all((raw/f).is_file() for f in files):
+        return []
+    try:
+        with (raw/'board.stdout').open(encoding='utf-8') as f:
+            header,board=(json.loads(line) for line in f if line.strip())
+    except ValueError:
+        return []
+    cfg,clock=(read(raw/f) for f in ('config.json','start_clock.json'))
+    nonce=state.get('nonce')
+    origin=clock['release_origin_ns']
+    if (nonce!=header.get('trial_id') or nonce!=board.get('trial_id') or nonce!=clock.get('trial_id') or
+            origin!=header.get('route_origin_ns') or origin!=board.get('server_origin_ns') or
+            len(board.get('requests',()))!=len(cfg['jobs'])):
+        return []
+    checked,issues=reconcile(board,read(raw/'adoption_wire.json'),nonce,origin,cfg['trial_command_base'])
+    if issues or not checked:
+        return []
+    del board,checked
+    track=read(raw/'tracks.json')
+    first={v:next((s['sim_ns'] for s in lane if s['host_ns']>=origin-15_000_000),None) for v,lane in track.items()}
+    active={g['name'] for g in read(raw/'gates.json')}
+    return [e for e in read(raw/'contact.json')['events'] if e['object_name'] in active and
+            first.get(e['vehicle']) is not None and e['sim_ns']>=first[e['vehicle']]]
+
+
 def outcomes(out,stage,verify):
     d=out/stage
     f=d/'gate3_freeze.json'
@@ -78,6 +110,9 @@ def outcomes(out,stage,verify):
         score=read(raw/'measurement.json') if (raw/'measurement.json').is_file() else {}
         event_file=raw/'contact.json'
         bars=score.get('bar_events',[])
+        recovered=named_contact_after_board_exit(raw,state,score)
+        if recovered:
+            bars=recovered
         if bars and event_file.exists():
             journal=read(event_file)
             evidence=journal['events'] if isinstance(journal,dict) else journal
@@ -92,7 +127,8 @@ def outcomes(out,stage,verify):
             condition=row['condition'],state=state.get('state','not_run'),source_fixed=row['source_fixed'],
             unknown=measured_runs.get(id,{}).get('unknown'),disputed=measured_runs.get(id,{}).get('disputed'),
             finish=score.get('finished'),
-            timing=score.get('timing'),contact=score.get('contact'),
+            timing=score.get('timing'),contact=True if recovered else score.get('contact'),
+            contact_source='board_exit_original_engine_journal' if recovered else 'saved_measurement' if score else None,
             rods=sorted({x['object_name'] for x in bars}),gate3_contact=any(
                 x['object_name'].endswith(('_3_left','_3_right')) for x in bars),
             clean=bool(score.get('finished') and score.get('contact') is False),
@@ -178,6 +214,40 @@ def fixed_tables(out,dest):
     emit(dest/'hetero_fixed_aircraft.csv',result)
 
 
+def verify_width_schedule(out,dest):
+    stages=('middle','narrow','wide')
+    paths=[out/stage/'gate3_freeze.json' for stage in stages]
+    if not all(p.is_file() for p in paths):
+        return
+    schedules=[open_schedule(p) for p in paths]
+    headers,rows=zip(*schedules)
+    keys=('block','order','arm','condition','wind','layout_sha256','fixed_configuration','jobs')
+    for k in ('binary_sha256','profile_sha256','selected_static','dispatch_basis'):
+        if len({h[k] for h in headers})!=1:
+            raise ValueError(f'Frozen widths disagree on {k}')
+    seen=set()
+    widths={}
+    for same_position in zip_longest(*rows):
+        first=same_position[0]
+        if any(row is None or any(row[k]!=first[k] for k in keys) for row in same_position):
+            raise ValueError('Frozen widths disagree on trial order or configuration')
+        signature=tuple(first[k] for k in ('block','condition','arm'))
+        if signature in seen:
+            raise ValueError('Duplicated frozen position')
+        seen.add(signature)
+        for stage,row in zip(stages,same_position):
+            width=row['inner_width_m']
+            if width!=widths.setdefault(stage,width) or any(abs(g['3']-row['case']['bar_m']-width)>1e-12
+                for g in row['case']['gate_widths'].values()):
+                raise ValueError(f'Inconsistent physical inner width in {stage}')
+    if len(seen)!=24 or not widths['narrow']<widths['middle']<widths['wide']:
+        raise ValueError('Expected 24 distinct positions per width and three ordered widths')
+    write_json(dest/'hetero_freeze_integrity.json',dict(positions_per_width=len(seen),total_positions=len(seen)*len(stages),
+        binary_sha256=headers[0]['binary_sha256'],profile_sha256=headers[0]['profile_sha256'],
+        selected_static=headers[0]['selected_static'],equal_fields=keys,
+        settings={stage:dict(width_m=widths[stage],sha256=digest(path)) for stage,path in zip(stages,paths)}))
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('out',type=Path)
@@ -185,6 +255,8 @@ def main():
     a=p.parse_args()
     dest=a.out/('recompute' if a.verify else 'analysis')
     dest.mkdir(exist_ok=True)
+    if a.verify:
+        verify_width_schedule(a.out,dest)
     full=[]
     groups=defaultdict(dict)
     continuous={}

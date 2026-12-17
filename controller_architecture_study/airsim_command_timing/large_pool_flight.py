@@ -129,9 +129,21 @@ def run_case(out,args,client,name,c,config,profile,adaptive=False,dispatch='sigm
                 log=(folder/'board.log').read_text(encoding='utf-8',errors='replace') if (folder/'board.log').exists() else ''
                 pid=next((s.split('=',1)[1] for s in log.splitlines() if s.startswith('FALCON_BOARD_PID=')),'')
                 isolated_process(args,folder,pid,cleanup=True)
-    s=flight_score(folder,c,profile['costs'])
-    if (folder/'result.json').is_file():
-        raw=read(folder/'result.json'); req=raw['requests']
+    s=measure_case(folder,c,profile['costs'],allowed)
+    write_json(folder/'measurement.json',s)
+    print(name,{k:s.get(k) for k in ('finished','timing','contact','min_cm','bend_cm','dpu_us','wait95_ms','error')},flush=True)
+    if s.get('error') and (folder/'board.log').exists():
+        log=(folder/'board.log').read_text(encoding='utf-8',errors='replace')
+        if any(x in log for x in ('Connection refused','Connection timed out','No route to host','Connection reset')):
+            raise ConnectionError(f'Board transport lost at {folder}')
+    return s
+
+
+def measure_case(folder,c,costs,allowed):
+    raw=read(folder/'result.json') if (folder/'result.json').is_file() else None
+    s=flight_score(folder,c,costs,raw_data=raw)
+    if raw is not None:
+        req=raw['requests']
         if any(r['model'] not in allowed or r.get('inferred_model',r['model']) not in allowed for r in req):
             raise RuntimeError(f'{folder} selected forbidden model')
         intervals=sorted((a//1000,b//1000) for r in req for a,b in api_intervals(r))
@@ -149,12 +161,6 @@ def run_case(out,args,client,name,c,config,profile,adaptive=False,dispatch='sigm
         s.update(api_busy=busy,wait95_ms=float(np.percentile(wait,95)) if wait else None,
                  ready_contended=sum(r.get('ready_count',0)>1 for r in req),bend_pressure=bend_pressure,
                  bend_cross_step=bend_cross_step)
-    write_json(folder/'measurement.json',s)
-    print(name,{k:s.get(k) for k in ('finished','timing','contact','min_cm','bend_cm','dpu_us','wait95_ms','error')},flush=True)
-    if s.get('error') and (folder/'board.log').exists():
-        log=(folder/'board.log').read_text(encoding='utf-8',errors='replace')
-        if any(x in log for x in ('Connection refused','Connection timed out','No route to host','Connection reset')):
-            raise ConnectionError(f'Board transport lost at {folder}')
     return s
 
 
@@ -281,6 +287,7 @@ if __name__=='__main__':
     parser.add_argument('--gust45-continue',action='store_true')
     parser.add_argument('--max-new-trials',type=int,default=0)
     parser.add_argument('--memory-floor-gib',type=float,default=0)
+    parser.add_argument('--commit-floor-gib',type=float,default=0)
     a=parser.parse_args()
     a.sim_host='192.168.77.1';a.jump='vitis-vm';a.board='axu3egb';a.remote_dir='/home/root/tcs_dnn_actions_20261201_001/validated'
     a.jump_options=('-b','192.168.125.1');a.joint18=True
