@@ -2,7 +2,10 @@ param([Parameter(Mandatory=$true)][string]$Output,
       [Parameter(Mandatory=$true)][ValidateSet('develop','device','formal','equal-cost','six-develop','six-technical','six-closed','six-mirror','six-link','six-rate16','six-elastic','six-gust45','six-gate-risk')][string]$Stage,
       [switch]$VitisBridge,
       [switch]$RetryEqualCost12,
-      [switch]$Gust45Continue)
+      [switch]$Gust45Continue,
+      [ValidateRange(15,360)][int]$StartupSeconds=50,
+      [ValidateRange(0,24)][int]$MaxNewTrials=0,
+      [ValidateRange(0,20)][double]$MemoryFloorGiB=0)
 $ErrorActionPreference='Stop'
 Set-Location -LiteralPath (Join-Path $PSScriptRoot '../..')
 $out=(Resolve-Path -LiteralPath $Output).Path
@@ -17,6 +20,8 @@ if($Stage -eq 'equal-cost') {
 }
 $board=@('-o','BatchMode=yes','-b','192.168.125.1','-o','ConnectTimeout=5','vitis-vm')
 $flyOptions=@()
+if($MaxNewTrials){$flyOptions+=@('--max-new-trials',$MaxNewTrials)}
+if($MemoryFloorGiB){$flyOptions+=@('--memory-floor-gib',$MemoryFloorGiB.ToString([Globalization.CultureInfo]::InvariantCulture))}
 if($Gust45Continue) {
     if($Stage -ne 'six-gust45'){throw 'Gust45Continue requires six-gust45'}
     $flyOptions+=@('--gust45-continue')
@@ -138,7 +143,8 @@ $sim=Start-Process -PassThru -WindowStyle Hidden -FilePath 'E:/epicGamesStrg/UE_
 "$Stage $($sim.Id)" | Add-Content -LiteralPath "$out/runtime/blocks.log"
 try {
     $ready=$null
-    for($i=0;$i -lt 100;$i++) {
+    $until=(Get-Date).AddSeconds($StartupSeconds)
+    while((Get-Date) -lt $until) {
         $ready=netstat -ano -p tcp | Select-String (":$port\s+.*LISTENING\s+{0}\s*$" -f $sim.Id)
         if($ready){break}
         if($sim.HasExited){throw 'AirSim exited'}

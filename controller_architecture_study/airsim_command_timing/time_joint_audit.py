@@ -193,7 +193,8 @@ def evaluate(out,stage,verify=False):
     data=read(dest/'audit.json')
     profile=read(folder/'profile/profile.json')
     services={int(m):v['service_us']+80 for m,v in profile['costs'].items()}
-    frozen=read(folder/'gate3_freeze.json')
+    from .frozen_schedule import open_schedule
+    frozen,_=open_schedule(folder/'gate3_freeze.json')
     seven=any(k in frozen for k in ('seven_trials_sha256','base19_trials_sha256','base19_segment'))
     actions=[]; choices=[]; order=[]; runs=[]; samples=[]; aircraft=[]
     for r in data['runs']:

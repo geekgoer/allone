@@ -24,7 +24,20 @@ DEADLINE_MS = 55
 
 
 def write_json(path, data):
-    path.write_text(json.dumps(data, indent=2, allow_nan=False)+'\n', encoding='utf-8')
+    # Dump directly to disk. The indented encoding may otherwise allocate
+    # millions of temporary strings for a large frozen schedule or trace.
+    from tempfile import NamedTemporaryFile
+
+    stream=NamedTemporaryFile(mode='w',encoding='utf-8',dir=path.parent,
+                              prefix=f'.{path.name}.',suffix='.writing',delete=False)
+    temp=Path(stream.name)
+    try:
+        with stream:
+            json.dump(data,stream,indent=2,allow_nan=False)
+            stream.write('\n')
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def reference(layout, seconds, derivative=0):

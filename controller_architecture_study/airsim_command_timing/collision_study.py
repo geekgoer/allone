@@ -56,11 +56,13 @@ def contact_journal(path, offset):
                  log_line=line) for line in lines if (m:=CONTACT_PATTERN.search(line))]
 
 
-def technical(client, out, case, log):
+def technical(client, out, case, log, *, openings=OPENINGS, both_sides=False):
     import airsim
     reports = []
-    tests=[('positive',OPENINGS[0],(OPENINGS[0]+case['bar_m'])/2)]
-    tests.extend(('center',width,0.) for width in OPENINGS)
+    tests=[('positive',openings[0],(openings[0]+case['bar_m'])/2)]
+    if both_sides:
+        tests.append(('negative',openings[0],-(openings[0]+case['bar_m'])/2))
+    tests.extend(('center',width,0.) for width in openings)
     for label, opening, lateral in tests:
         width=opening+case['bar_m']
         start=log.stat().st_size
@@ -93,11 +95,15 @@ def technical(client, out, case, log):
             report['before']=dict(has_collided=before.has_collided,time_stamp=before.time_stamp,object_name=before.object_name)
             report['after']=dict(has_collided=last.has_collided,time_stamp=last.time_stamp,object_name=last.object_name)
             reports.append(report)
-    p,*centers=reports
+    hits=reports[:2 if both_sides else 1]
+    centers=reports[len(hits):]
     clear=[n['gate']['net_opening_m'] for n in centers if not n['before']['has_collided']
            and not n['contacts'] and not n['after']['has_collided'] and max(r['position'][0] for r in n['samples'])>.95]
-    passed=(bool(p['contacts']) and not p['before']['has_collided'] and bool(clear)
-            and p['after']['time_stamp'] in {ev['sim_ns'] for ev in p['contacts']})
+    passed=bool(clear) and all(p['contacts'] and not p['before']['has_collided'] and
+            p['after']['time_stamp'] in {ev['sim_ns'] for ev in p['contacts']} for p in hits)
+    if both_sides:
+        passed=passed and len(clear)==len(openings) and not (
+            {q['object_name'] for q in hits[0]['contacts']} & {q['object_name'] for q in hits[1]['contacts']})
     write_json(out/TECHNICAL_LOG,dict(passed=passed,clear_openings_m=clear,cases=reports))
     client.simPause(False)
     return passed

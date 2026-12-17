@@ -428,11 +428,12 @@ def audit(folder,out):
 
 
 def verify_scores(folder,out):
-    plan=read(folder/'gate3_freeze.json')
+    from .frozen_schedule import open_schedule
+    _,rows=open_schedule(folder/'gate3_freeze.json')
     costs=read(folder/'profile/profile.json')['costs']
     fields=('finished','timing','contact','min_cm','bend_cm','dpu_us','gate_points','turns','bar_events')
     comparisons=[]
-    for row in plan['rows']:
+    for row in rows:
         path=folder/row['id']
         saved=path/'measurement.json'
         if not saved.exists() or not (path/'result.json').exists():

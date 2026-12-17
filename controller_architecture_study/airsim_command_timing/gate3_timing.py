@@ -3,6 +3,7 @@ from argparse import ArgumentParser
 from collections import Counter
 from copy import deepcopy
 from itertools import product
+import json
 from pathlib import Path
 from shutil import copyfile
 from statistics import mean, median
@@ -195,16 +196,41 @@ def freeze(folder,rows,stage,step,profile_path=None,**details):
 
 
 def campaign(out,args,client,profile):
-    frozen=read(out/'gate3_freeze.json')
+    from .frozen_schedule import open_schedule, windows_memory
+
+    frozen,rows=open_schedule(out/'gate3_freeze.json')
     if frozen['profile_sha256']!=digest(out/'profile/profile.json'):
         raise ValueError('frozen timing profile changed')
-    for k,row in enumerate(frozen['rows'],1):
+    limit=getattr(args,'max_new_trials',0)
+    memory_floor=getattr(args,'memory_floor_gib',0)
+    attempted=0
+    first=[]
+    def record_memory(row,phase):
+        physical,commit=windows_memory()
+        status=dict(trial=row['id'],phase=phase,physical_gib=physical/2**30,commit_gib=commit/2**30)
+        with (out/'runtime/memory.jsonl').open('a',encoding='utf-8') as journal:
+            journal.write(json.dumps(status)+'\n')
+        return min(physical,commit)/2**30
+
+    for k,row in enumerate(rows,1):
+        pending=not ((out/'positions'/f"{row['id']}.json").exists() or (out/row['id']).exists())
+        if pending and limit and attempted>=limit:
+            return
+        if pending and memory_floor and record_memory(row,'before')<memory_floor:
+            raise MemoryError(f'Available RAM or commit below {memory_floor} GiB before {row["id"]}; the trial was not started')
         fly_row(out,args,client,profile,row)
+        attempted+=int(pending)
+        if pending and memory_floor:
+            record_memory(row,'after')
+        if frozen.get('block_reallocation') and k<=18:
+            first.append(row)
         if k==18 and frozen.get('block_reallocation') and frozen['stage']=='formal' and frozen.get('strategy') in ('halves','quota','save_static'):
             from .block_reallocation import actual_tables_differ
-            if not actual_tables_differ(out,frozen['rows'][:18]):
+            if not actual_tables_differ(out,first):
                 write_json(out/'formal_positional_stop.json',dict(after=18,reason='no different adopted midpoint allocation'))
                 break
+    if limit:
+        write_json(out/'runtime/ordered_batch_complete.json',dict(schedule_sha256=digest(out/'gate3_freeze.json')))
 
 
 def verify_technical(out):

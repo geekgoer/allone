@@ -239,16 +239,19 @@ def ready_choices(jobs, receipt, origin_lower, origins, timing, service, episode
 
 
 def audit(source,out):
+    from .frozen_schedule import open_schedule
     out.mkdir(parents=True,exist_ok=True)
     freezes=(source/'formal',source/'preflight') if not (source/'gate3_freeze.json').exists() else (source,)
     all_failures=[]; all_gaps=[]; all_choices=[]; all_runs=[]; all_steps=[]; all_withdrawals=[]; all_swaps=[]
     comparison={}
     tally=defaultdict(Counter); dispatch=defaultdict(Counter)
     seven=False
+    methods=set()
     for stage in freezes:
-        frozen=read(stage/'gate3_freeze.json')
+        frozen,plans=open_schedule(stage/'gate3_freeze.json')
         seven=seven or any(k in frozen for k in ('seven_trials_sha256','base19_trials_sha256','base19_segment'))
-        for plan in frozen['rows']:
+        for plan in plans:
+            methods.add(plan['arm'])
             folder=stage/plan['id']
             rec=folder/'result.json'
             measure=read(folder/'measurement.json') if (folder/'measurement.json').exists() else {}
@@ -386,7 +389,6 @@ def audit(source,out):
     emit(out/'per_run.csv',all_runs)
     contrasts=CONTRASTS
     if seven:
-        methods={r['arm'] for r in frozen['rows']}
         contrasts=contrasts+(('I','P'),('I','R'),('R','P'),('P','E'),('L','H'),
                              ('B','P'),('P','C'),('W','C'),('whole','wait'),('whole','split'),
                              ('whole','yield'),('wait','yield'),('split','yield'))+tuple(

@@ -278,7 +278,10 @@ if __name__=='__main__':
     parser.add_argument('--binary',required=True);parser.add_argument('--log',type=Path,required=True)
     parser.add_argument('--port',type=int,default=41593);parser.add_argument('--vitis-bridge',action='store_true')
     parser.add_argument('--retry-equal-cost-12',action='store_true')
-    parser.add_argument('--gust45-continue',action='store_true');a=parser.parse_args()
+    parser.add_argument('--gust45-continue',action='store_true')
+    parser.add_argument('--max-new-trials',type=int,default=0)
+    parser.add_argument('--memory-floor-gib',type=float,default=0)
+    a=parser.parse_args()
     a.sim_host='192.168.77.1';a.jump='vitis-vm';a.board='axu3egb';a.remote_dir='/home/root/tcs_dnn_actions_20261201_001/validated'
     a.jump_options=('-b','192.168.125.1');a.joint18=True
     if a.vitis_bridge:

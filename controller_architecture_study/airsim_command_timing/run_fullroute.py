@@ -340,7 +340,11 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
                     except Exception as e:
                         (folder/f'{name}_trace_error.txt').write_text(repr(e),encoding='utf-8')
                 write_json(folder/'tracks.json',tracks)
-                (folder/'board.stdout').write_text(first+stdout,encoding='utf-8')
+                tracks.clear()
+                futures.clear()
+                with (folder/'board.stdout').open('w',encoding='utf-8') as capture:
+                    capture.write(first)
+                    capture.write(stdout)
                 if joint18 is not None:
                     audits={}
                     for name in vehicles:
@@ -349,9 +353,11 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
                         except Exception as e:
                             audits[name]=dict(error=repr(e))
                     write_json(folder/('adoption_wire.json' if isolated else 'adoption_audit.json'),audits)
-                if board.returncode or not stdout.strip():
+                if board.returncode or not stdout:
                     raise RuntimeError(f'board command exited {board.returncode}')
-                results=json.loads(stdout.splitlines()[-1])
+                last=stdout.rfind('\n',0,len(stdout)-1)+1
+                results=json.loads(stdout[last:])
+                del stdout
                 write_json(folder/'result.json',results)
                 if trial_id and (results.get('trial_id')!=trial_id or results.get('server_origin_ns')!=origin):
                     raise RuntimeError('wrong trial in board result')

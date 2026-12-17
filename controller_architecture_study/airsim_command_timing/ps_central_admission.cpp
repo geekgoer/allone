@@ -147,6 +147,7 @@ bool read_sample(rpc::client& rpc, const std::string& vehicle, std::uint64_t exp
 #endif
 #ifdef FALCON_RESOURCE_PIPELINE
 #include "fleet24_calendar.hpp"
+#include "hetero_window.hpp"
 #include "recovery_slack.hpp"
 #include "resource_pipeline.hpp"
 #endif

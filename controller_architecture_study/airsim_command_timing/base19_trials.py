@@ -158,7 +158,7 @@ def grid_replay(out):
                profile_sha256=digest(PROFILE), results=results, guarded=guarded))
 
 
-def options(case, jobs, upgrades, bounded):
+def options(case, jobs, upgrades, bounded, *, extra_donors_only=False):
     """Offer direct edits and at most four nearby alternative donors."""
     times = [j['release_ms'] for j in jobs]
     allowed = None
@@ -180,7 +180,7 @@ def options(case, jobs, upgrades, bounded):
         for k in range(bisect_left(times, times[i]-36), bisect_right(times, times[i]+36)):
             donor = jobs[k]
             if donor['priority'] != j['priority'] and not donor['optional'] and (
-                    donor['recovery_role'] == 'extra' or donor['model'] != 19):
+                    donor['recovery_role'] == 'extra' or (not extra_donors_only and donor['model'] != 19)):
                 others.append(k)
         others.sort(key=lambda k: (jobs[k]['model'] == 19, times[k] > times[i],
                                    abs(times[k]-times[i]), k))
@@ -631,7 +631,8 @@ def freeze_campaign(folder, rows, stage, profile_path, binary=None, **details):
     fingerprint = digest(binary) if binary else None
     path = folder/'gate3_freeze.json'
     if path.is_file():
-        old = read(path)
+        from .frozen_schedule import open_schedule
+        old,_ = open_schedule(path)
         if (old['profile_sha256'], old['binary_sha256']) != (digest(profile_path), fingerprint):
             raise ValueError(f'{path} already exists with a different profile or binary')
         if not details.get('draft') or old['base19_trials_sha256'] == digest(Path(__file__)):
