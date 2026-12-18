@@ -267,7 +267,7 @@ def command_valid(job,event,previous_stamp,previous_version,due):
                 job.get('adoption_upper_ns',float('inf'))<=due and not job.get('saturated_input_channels'))
 
 
-def inspect(out,folder,row):
+def inspect(out,folder,row,plane_only=False):
     p=folder/row['id']; position=folder/'positions'/f'{p.name}.json'; reg=read(position) if position.exists() else {}
     ledger=dict(slot=row['order'],trial=p.name,phase_ms=row['phase_ms'],stage=row['batch'],state=reg.get('state','not_run'),
         wind=row['direction'],expected=len(row['jobs']),role_order=';'.join(row['roles'].values()),position=str(position),
@@ -317,6 +317,7 @@ def inspect(out,folder,row):
                 previous_model_tag=j.get('sample_adopted_id'),dpu_us=j.get('dpu_run_us',0),
                 service_us=j.get('ps_dpu_service_us',0),
                 roll_command=j.get('command_rates_throttle',[None])[0],status=j['status'])
+            if plane_only: item['taken_ms']=(ev['taken_ns']-origin)/1e6 if ev else None
             previous_stamp=stamp if stamp else previous_stamp; previous_version=j['tag'] if ev else previous_version
             actual.append(item)
         commands.extend(actual)
@@ -352,7 +353,10 @@ def inspect(out,folder,row):
             window_calls=len(win),window_dpu_us=sum(e['dpu_us'] for e in win),total_dpu_us=sum(e['dpu_us'] for e in actual),
             window_service_us=sum(e['service_us'] for e in win),total_service_us=sum(e['service_us'] for e in actual),
             recovery_valid=recovery['valid'] if recovery else None,evidence=str(p),**{k:x for k,x in geoms[v].items() if k!='vehicle'})
+        if plane_only:
+            r.update(apertures=metrics['aperture_crossings'],min_cm=100*metrics['min_margin_m'] if metrics['min_margin_m'] is not None else None)
         details[act]=(v,r,actual); plane.append(r)
+    if plane_only: return ledger,plane,commands,paths,dict(tracks=tr,wind=flags,origin=origin)
     origin_states={role:aligned(tr[v],origin) for role,(v,_,_) in details.items()}
     base_v,base,base_events=details['A']; base_spec={(e['release_ms'],e['scheduled_model']) for e in base_events}
     for act,(v,r,items) in details.items():
