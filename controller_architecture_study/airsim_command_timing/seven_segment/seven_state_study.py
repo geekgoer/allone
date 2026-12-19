@@ -194,7 +194,9 @@ def group_state(s, limits):
     count = np.sum(np.column_stack([abs(s[k]) >= limits[k] for k in ("ey", "vy", "tilt")]), axis=1)
     trend = np.sign(s["ey"] * s["vy"]).astype(int)
     trend[(abs(s["ey"]) < .03) | (abs(s["vy"]) < .08)] = 0
-    group = np.asarray(GROUPS)[np.where(count == 0, 0, np.where(count == 1, 2, 5) - trend)]
+    direction = np.where(trend > 0, "out", np.where(trend < 0, "in", "neutral"))
+    group = np.char.add(np.where(count == 1, "single_", "multi_"), direction)
+    group[count == 0] = "track"
     group[~s["valid"]] = "unknown"
     return group
 
@@ -360,7 +362,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--handoff", type=Path, default=DEFAULT_HANDOFF)
     parser.add_argument("--train", type=Path, default=TRAIN_ROOT / "train.npz")
-    parser.add_argument("--out", type=Path, default=HERE)
+    # Do not overwrite the archived table that used the old in/neutral mapping.
+    parser.add_argument("--out", type=Path, default=RESULTS / "central_seven_state_v2")
     args = parser.parse_args()
     out = args.out.resolve()
     if not out.is_relative_to(RESULTS):
