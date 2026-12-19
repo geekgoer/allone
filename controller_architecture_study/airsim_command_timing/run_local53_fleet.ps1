@@ -1,10 +1,10 @@
 param([Parameter(Mandatory=$true)][string]$Output,
-      [Parameter(Mandatory=$true)][ValidateSet('swap','swap-restored','technical','technical-restored','fleet','fleet-restored')][string]$Stage,
+      [Parameter(Mandatory=$true)][ValidateSet('swap','swap-restored','technical','technical-restored','fleet','fleet-restored','continuity-technical','continuity-formal','continuity-formal-restored')][string]$Stage,
       [switch]$CoreOnly,
       [ValidateSet(0,48,60)][int]$FleetSize=0,
       [ValidateRange(0,40)][int]$RestoreSlot=0)
 $ErrorActionPreference='Stop'
-if(($Stage -eq 'fleet-restored') -ne [bool]$RestoreSlot){throw 'Specify a single restored fleet position'}
+if(($Stage -in @('fleet-restored','continuity-formal-restored')) -ne [bool]$RestoreSlot){throw 'Specify a single restored fleet position'}
 Set-Location -LiteralPath (Join-Path $PSScriptRoot '../..')
 $out=(Resolve-Path -LiteralPath $Output).Path
 $rt=Join-Path $out 'runtime'
@@ -22,7 +22,7 @@ try {
     $deployment=if($freezeStage -eq 'swap'){$rt}else{"$rt/fleet_board"}
     if(!(Test-Path -LiteralPath "$deployment/goldens_board.json")){
         $binary=(Get-Content -Raw -LiteralPath "$deployment/board_binary.txt").Trim()
-        if($binary -notmatch '^/home/root/route_b_sched_fleet60_[A-Za-z0-9]+/ps_central_admission$'){
+        if($binary -notmatch '^/home/root/route_b_sched_fleet60_(continuity_)?[A-Za-z0-9]+/ps_central_admission$'){
             throw 'Unrecognized fleet binary for board golden test'
         }
         $lines=ssh -o BatchMode=yes -o BindAddress=192.168.125.1 -o ConnectTimeout=5 vitis-vm "ssh -o BatchMode=yes axu3egb '$binary --seven-model-goldens /home/root/route_b_sched_seven_RHu4Re/golden'"
@@ -34,10 +34,16 @@ try {
         if($CoreOnly -and $row.arm -eq 'H'){continue}
         if($FleetSize -and $row.n -ne $FleetSize){continue}
         $n=$row.slot
-        $name=if($Stage -eq 'swap'){'slot_{0:d2}' -f $n}else{'{0}_{1:d2}' -f $Stage,$n}
+        $name=if($Stage -eq 'swap'){'slot_{0:d2}' -f $n}elseif($Stage -eq 'continuity-formal-restored'){
+            'supplement/slot_{0:d2}' -f $n
+        }elseif($Stage -like 'continuity-*'){
+            '{0}/slot_{1:d2}' -f ($Stage -replace '^continuity-',''),$n
+        }else{'{0}_{1:d2}' -f $Stage,$n}
         $slot=Join-Path $out $name
         if($Stage -like '*-restored'){
-            $first=if($freezeStage -eq 'swap'){Join-Path $out ('slot_{0:d2}' -f $n)}else{
+            $first=if($freezeStage -eq 'swap'){Join-Path $out ('slot_{0:d2}' -f $n)}elseif($freezeStage -eq 'continuity-formal'){
+                Join-Path $out ('formal/slot_{0:d2}' -f $n)
+            }else{
                 Join-Path $out ('{0}_{1:d2}' -f $freezeStage,$n)
             }
             $original=Join-Path $first $row.id
@@ -46,7 +52,7 @@ try {
             }
             if($freezeStage -eq 'swap' -and ((Test-Path -LiteralPath "$original/start_clock.json") -or
                !(Select-String -LiteralPath "$original/board.log" -Pattern 'CENTRAL_ADMISSION: stream error' -SimpleMatch))){continue}
-            if($freezeStage -eq 'fleet'){
+            if($freezeStage -in @('fleet','continuity-formal')){
                 $failure=(Get-Content -Raw -LiteralPath "$original/failure.json"|ConvertFrom-Json).error
                 if((Test-Path -LiteralPath "$original/start_clock.json") -or
                    (Test-Path -LiteralPath "$original/result.json") -or

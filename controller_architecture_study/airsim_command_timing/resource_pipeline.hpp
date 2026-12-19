@@ -25,6 +25,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         Ns proposal_sample=0, proposal_latest=0, proposal_adopted=0, proposed_at=0;
         std::uint64_t proposal_version=0;
         std::size_t owner=0;
+        unsigned lane_index=0, misses=0;
         bool rate_core=false, rate_candidate=false;
         int rate_gate=0;
         double rate_score=0., rate_bound=-1.;
@@ -38,6 +39,10 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     const bool calendar=settings.value("fixed_order_calendar",false);
     const bool fleet60=settings.value("fleet60_study",false);
     const bool best_effort=settings.value("fleet60_best_effort",false);
+    const auto continuity_mode=settings.value("fleet60_continuity",std::string());
+    const bool continuity_trial=!continuity_mode.empty();
+    const bool ready_edf=continuity_trial && continuity_mode!="O";
+    const bool protect=continuity_mode=="P";
     const bool risk=settings.count("gate_risk")!=0;
     const auto risk_spec=settings.value("gate_risk",Json::object());
     const auto continuity=settings.value("recovery",Json::object());
@@ -183,6 +188,9 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     const auto speed_study=cfg.value("speed_study",false);
     const auto route_finish=cfg.value("route_finish_ms",24000)*ms;
     require(!best_effort || fleet60,"overload fallback requires the fleet study");
+    require(!continuity_trial || (fleet60 && !best_effort && layouts.size()==60 &&
+        (continuity_mode=="O" || continuity_mode=="D" || continuity_mode=="P")),
+        "invalid continuity experiment settings");
     require(!fleet60 || (seven_models && base19 && calendar && segment_mode=="whole" &&
                         budget==horizon/1000 && !rotate && !elastic && !recovery_admit),
             "invalid fleet study settings");
@@ -289,6 +297,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         require(w.release>=origin && w.release<origin+horizon && w.cost>0,"invalid pipeline job");
         if (!per_plane[plane].empty())
             require(w.release>jobs[per_plane[plane].back()].release,"same aircraft releases out of order");
+        w.lane_index=unsigned(per_plane[plane].size());
         per_plane[plane].push_back(i);
         if (w.active) required+=w.cost;
         w.log=row;
@@ -372,6 +381,16 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         require(required/costs.at("16").at("api_us").get<int>()<=6389,"flight count budget exceeded");
     if (risk) require(budget<=12969670,"gate-risk API budget exceeded");
     typedef fleet24::Time CalendarTime;
+    struct DispatchEvent {
+        Ns time, lock_ns, search_ns;
+        unsigned head, edf, selected, critical, displaced, reason, boundary, offset, count;
+    };
+    std::vector<DispatchEvent> continuity_events;
+    std::vector<std::uint16_t> continuity_tags;
+    if (continuity_trial) {
+        continuity_events.reserve(table.size());
+        continuity_tags.reserve(table.size()*12);
+    }
     std::vector<CalendarTime> ends(jobs.size()), rebuild;
     rebuild.reserve(jobs.size());
     const auto slot=[&](unsigned i,int service) {
@@ -1291,6 +1310,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         auto& link=*links[plane];
         std::uint64_t version=0, unconfirmed=0;
         Ns held=0;
+        unsigned last_adopted_index=0;
         unsigned previous=0;
         const auto record_receipt=[&](Work& job,const Sample& s) {
             job.log["adopt_server_ns"]=s.adopted;
@@ -1298,6 +1318,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             job.log["receipt_ns"]=relative(now());
             job.log["status"]=clock.latest(s.adopted)<=job.cutoff ? "adopted" : "adopted_late";
             version=s.id; held=s.adopted; unconfirmed=0;
+            last_adopted_index=job.lane_index;
             if (elastic || risk || recovery_enabled) {
                 std::lock_guard<std::mutex> lock(mutex);
                 matched_versions[plane]=s.id;
@@ -1670,6 +1691,13 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                         {"expected",version},{"pending",unconfirmed},{"held_early_ns",held?relative(clock.earliest(held)):0}};
                 } else {
                     w.previous_adopted=held ? clock.earliest(held) : 0;
+                    if (continuity_trial && held) {
+                        w.misses=w.lane_index-last_adopted_index-1;
+                        w.log["hold_limit_ns"]=relative(w.previous_adopted+250*ms);
+                        w.log["misses_since_adoption"]=w.misses;
+                    }
+                    if (continuity_trial && w.successor)
+                        w.log["next_release_ns"]=relative(w.successor);
                     w.cutoff=std::min(w.release+55*ms,clock.earliest(w.input.stamp)+freshness);
                     if (held) w.cutoff=std::min(w.cutoff,clock.earliest(held)+250*ms);
                     // Leave the existing eight-ms receipt window before the
@@ -1962,6 +1990,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     try {
         std::unique_lock<std::mutex> lock(mutex);
         while (completed<jobs.size()) {
+            const auto locked_at=continuity_trial ? now() : Ns(0);
             Work** next=nullptr;
             for (auto& w:ready) if (w) {
                 if (!next || (policy!="fifo" ? std::tie(w->cutoff,w->ready,w->tag)<std::tie((*next)->cutoff,(*next)->ready,(*next)->tag)
@@ -1975,6 +2004,48 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                 }
                 next=nullptr;
                 if (cursor<jobs.size()) for (auto& w:ready) if (w==&jobs[cursor]) next=&w;
+            }
+            continuity_dispatch::Choice continuity_choice;
+            std::array<continuity_dispatch::Job,continuity_dispatch::max_visible> visible{};
+            std::size_t visible_count=0;
+            unsigned continuity_head=0;
+            Ns decision_epoch=0, search_ns=0;
+            if (continuity_trial) {
+                if (cursor<jobs.size()) continuity_head=unsigned(jobs[cursor].tag);
+                // The worker holds on this request until computed. Its
+                // published input/version snapshot cannot change under us.
+                for (auto& w:ready) if (w) {
+                    visible[visible_count++]={unsigned(w->tag),w->ready,w->cutoff,w->service*1000,
+                        w->previous_adopted ? w->previous_adopted+250*ms : 0,w->successor,w->misses};
+                }
+                decision_epoch=now();
+                if (ready_edf) {
+                    next=nullptr;
+                    bool rejected=false;
+                    for (auto& w:ready) if (w && (decision_epoch+delivery_ns+w->service*1000>=w->cutoff ||
+                            w->input.id!=matched_versions[w->owner] || spent+w->cost>budget)) {
+                        w->log["status"]=spent+w->cost>budget ? "dpu_budget_exhausted" :
+                            w->input.id!=matched_versions[w->owner] ? "stale_before_dpu" : "late_before_dpu";
+                        w->log["dispatch_guard_ns"]=relative(decision_epoch);
+                        w->dispatched=true;
+                        w->computed=true;
+                        w=nullptr;
+                        rejected=true;
+                    }
+                    if (rejected) {
+                        cv.notify_all();
+                        continue;
+                    }
+                    continuity_choice=continuity_dispatch::choose(visible,visible_count,decision_epoch,
+                                                                  origin+route_finish,protect);
+                    auto chosen=continuity_choice.selected;
+                    if (chosen && now()+delivery_ns+jobs[chosen-1].service*1000>=jobs[chosen-1].cutoff) {
+                        chosen=continuity_choice.edf;
+                        continuity_choice.reason=3;
+                    }
+                    if (chosen) next=&ready[jobs[chosen-1].owner];
+                }
+                search_ns=now()-decision_epoch;
             }
             if (best_effort && !next) {
                 for (auto& w:ready) if (w && w->optional &&
@@ -2003,7 +2074,11 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             int count=0;
             Ns decision_start=0;
             std::uint64_t edf_tag=0;
-            if (restricted) {
+            if (ready_edf) {
+                count=int(visible_count);
+                edf_tag=continuity_choice.edf;
+                decision_start=decision_epoch;
+            } else if (restricted) {
                 std::vector<joint_policy::Ready> full;
                 full.reserve(ready.size());
                 for (std::size_t owner=0;owner<ready.size();++owner) if (ready[owner]) {
@@ -2231,6 +2306,14 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                 if (window_guard) running_release_ms=release_millis(w);
                 busy_until=relative(now())/1000+w.service;
             }
+            if (continuity_trial) {
+                const auto end=now();
+                continuity_events.push_back({relative(decision_epoch),end-locked_at,ready_edf ? search_ns : end-decision_epoch,
+                    continuity_head,unsigned(edf_tag),
+                    unsigned(w.tag),continuity_choice.critical,continuity_choice.displaced,continuity_choice.reason,
+                    continuity_choice.boundary,unsigned(continuity_tags.size()),unsigned(visible_count)});
+                for (std::size_t i=0;i<visible_count;++i) continuity_tags.push_back(std::uint16_t(visible[i].tag));
+            }
             lock.unlock();
             w.log["dispatch_ns"]=relative(now());
             if (joint || restricted) {
@@ -2384,6 +2467,14 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         output["fleet60_study"]=true;
         output["fleet60_best_effort"]=best_effort;
         output["budget_us"]=budget;
+    }
+    if (continuity_trial) {
+        auto events=Json::array();
+        for (const auto& e:continuity_events)
+            events.push_back(Json::array({e.time,e.lock_ns,e.search_ns,e.head,e.edf,e.selected,e.critical,
+                e.displaced,e.reason,e.boundary,e.offset,e.count}));
+        output["continuity"]=Json{{"mode",continuity_mode},{"events",std::move(events)},
+                                 {"visible_tags",std::move(continuity_tags)}};
     }
     return output;
 }
