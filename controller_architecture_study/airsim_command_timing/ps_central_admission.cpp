@@ -3,6 +3,7 @@
 #include "features/features.hpp"
 #include "joint_live.hpp"
 #include "continuity_dispatch.hpp"
+#include "admission_next2.hpp"
 #include "deferred_recheck.hpp"
 #ifdef FALCON_RESOURCE_PIPELINE
 #include "joint_policy.hpp"

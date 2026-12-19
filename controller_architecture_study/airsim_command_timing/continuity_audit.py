@@ -15,27 +15,37 @@ from .run_single_period_contrast import digest
 
 PAIRS=(('LO','LD'),('LD','LP'),('LO','LP'),('EO','ED'),('ED','EP'),('EO','EP'),
        ('EO','LO'),('ED','LD'),('EP','LP'))
+NEXT2_PAIRS=(('LP','LG'),('LG','LQ'),('EP','EQ'),('EQ','LQ'),('EP','LQ'),('LD','LQ'),('AQ','LQ'))
 
 
 def dispatch_audit(raw,row,commands,planes):
     c=raw['continuity']
     mode=row['arm'][1]
+    new_mode=mode in ('G','Q')
     assert c['mode']==mode
     jobs={j['tag']:j for j in raw['requests']}
     cmd={int(j['tag']):j for j in commands}
     p={j['vehicle']:j for j in planes}
     following={}
+    following_base={}
     for lane in p:
         items=[j for j in commands if j['vehicle']==lane]
         following.update({int(j['tag']):items[i+1:i+3] for i,j in enumerate(items)})
+        if 'next2' in c:
+            next_base=[]
+            for j in reversed(items):
+                following_base[int(j['tag'])]=next_base[:2]
+                if j['role']=='base': next_base=[j]+next_base[:1]
         indices={int(j['tag']):i for i,j in enumerate(items)}
+        base_count=np.cumsum([j['role']=='base' for j in items])
         width=raw['clock_offset_ns'][1]-raw['clock_offset_ns'][0]
         for i,item in enumerate(items):
             j=jobs[int(item['tag'])]
             if 'visible_ns' not in j:
                 continue
-            if i+1<len(items):
-                assert j['next_release_ns']==jobs[int(items[i+1]['tag'])]['release_ns']
+            successor=next((q for q in items[i+1:] if not new_mode or q['role']=='base'),None)
+            if successor:
+                assert j['next_release_ns']==jobs[int(successor['tag'])]['release_ns']
             else:
                 assert 'next_release_ns' not in j
             previous=j['sample_adopted_id']
@@ -43,7 +53,9 @@ def dispatch_audit(raw,row,commands,planes):
                 assert previous in indices and indices[previous]<i
                 last=jobs[previous]
                 assert last['receipt_ns']<=j['visible_ns']
-                assert j['misses_since_adoption']==i-indices[previous]-1
+                miss=(int(base_count[i]-(item['role']=='base')-base_count[indices[previous]])
+                      if new_mode else i-indices[previous]-1)
+                assert j['misses_since_adoption']==miss
                 assert j['hold_limit_ns']==last['adopt_server_ns']-raw['server_origin_ns']-width+250*MS
             else:
                 assert not j.get('hold_limit_ns')
@@ -72,13 +84,13 @@ def dispatch_audit(raw,row,commands,planes):
         assert expected==set(tags),(row['id'],selected,sorted(expected-set(tags)),sorted(set(tags)-expected))
         queue=[Job(tag,jobs[tag]['ready_ns'],jobs[tag]['cutoff_ns'],jobs[tag].get('hold_limit_ns',0),
                    jobs[tag].get('next_release_ns',0),jobs[tag].get('misses_since_adoption',0)) for tag in tags]
-        candidate,expected_edf,expected_critical,expected_displaced,expected_reason=choose(queue,at,mode)
+        candidate,expected_edf,expected_critical,expected_displaced,expected_reason=choose(queue,at,'P' if new_mode else mode)
         if mode!='O':
             assert edf==expected_edf and edf != 0,(row['id'],event,expected_edf)
-            assert (selected==candidate or reason==3 and selected==edf),(row['id'],event,candidate)
-            assert reason==expected_reason or reason==3
+            assert (selected==candidate or reason in (3,4) and selected==edf),(row['id'],event,candidate)
+            assert reason==expected_reason or reason==3 or mode=='Q' and reason==4
             if reason==1:
-                assert critical==expected_critical and displaced==expected_displaced and selected==critical
+                assert critical==expected_critical and (mode=='Q' or displaced==expected_displaced) and selected==critical
             if reason==2:
                 assert critical==expected_critical
         if mode!='O' and any(jobs[tag]['visible_ns']>at for tag in tags):
@@ -99,6 +111,9 @@ def dispatch_audit(raw,row,commands,planes):
                     misses=j.get('misses_since_adoption',0),outcome=t['outcome'],adopt_ms=t['adopt_ms'],
                     service_us=t['ps_service_us'],max_gap_ms=p[v]['max_gap_ms'],clean_finish=p[v]['clean_finish'],
                     after=[dict(tag=x['tag'],outcome=x['outcome'],adopt_ms=x['adopt_ms']) for x in following[tag]]).items()})
+                if following_base:
+                    e[f'{label}_after_base']=[{k:x[k] for k in ('tag','release_ms','due_ms','adopt_ms','outcome','on_time')}
+                                             for x in following_base[tag]]
             events.append(e)
     assert seen=={j['tag'] for j in jobs.values() if 'dispatch_ns' in j}
     durations=[(j['dpu_start_ns'],j['dpu_done_ns']) for j in jobs.values() if 'dpu_start_ns' in j]
@@ -188,7 +203,7 @@ def historical_idle(rows, horizon):
     return dict(inference_busy_ms=use/MS,ready_idle_ms=idle/MS,ready_peak=peak)
 
 
-def trial(out,stage,item,trace):
+def trial(out,stage,item,trace,reference_batches=None):
     folder=out/stage/f'slot_{item["slot"]:02d}'
     row=load_slot(folder,item)
     meta,planes,states,wind=summarize_flight(out,folder,row,trace)
@@ -243,13 +258,16 @@ def trial(out,stage,item,trace):
         meta.update({f'{label}_{k}':v for k,v in historical_idle(raw['requests'],end).items()})
     meta['first_miss_ms']=first_miss/MS
     meta['first_gap_ms']=first_gap/MS
+    if 'next2' in raw['continuity']:
+        from .admission_next2_audit import evidence
+        meta.update(evidence(raw,row,cmds,planes,trace,reference_batches))
     emit(trace/f'{row["id"]}_dispatch_events.csv',events)
     return meta,planes,states,wind,events
 
 
-def pairs(block,by_arm):
+def pairs(block,by_arm,comparison=PAIRS):
     summary,aircraft=[],[]
-    for x,y in PAIRS:
+    for x,y in comparison:
         if x not in by_arm or y not in by_arm:
             continue
         a,b=by_arm[x],by_arm[y]
@@ -272,6 +290,9 @@ def pairs(block,by_arm):
                 reference_contact_prior_miss=p.get('precontact_miss_cause'),candidate_contact_prior_miss=q.get('precontact_miss_cause'),
                 delta_third_cm=q['third_cm']-p['third_cm'] if same and p['third_cm'] is not None and q['third_cm'] is not None else None,
                 delta_bend_cm=q['bend_cm']-p['bend_cm'] if same and p['bend_cm'] is not None and q['bend_cm'] is not None else None))
+            if comparison==NEXT2_PAIRS:
+                rows[-1].update(reference_min_cm=p.get('min_cm') if same else None,
+                                candidate_min_cm=q.get('min_cm') if same else None)
         aircraft.extend(rows)
         for kind,subset in [('all',rows),('strict',[r for r in rows if r['strict']])]:
             counts=Counter(r['change'] for r in subset)
@@ -283,23 +304,39 @@ def pairs(block,by_arm):
             for field in ('long_gap','terminal','clean','contact','incomplete','api_us','on_time_cnt','clean_wind','clean_others'):
                 rec['delta_'+field]=t[field]-s[field] if field in s and field in t else None
             rec['equal_api']=bool(s.get('all_timing') and t.get('all_timing') and abs(rec['delta_api_us'])<=.03*s['api_us'])
+            if comparison==NEXT2_PAIRS:
+                minima=[(r['reference_min_cm'],r['candidate_min_cm']) for r in subset
+                        if r['reference_min_cm'] is not None and r['candidate_min_cm'] is not None]
+                rec['delta_team_min_cm']=min(b for a,b in minima)-min(a for a,b in minima) if minima else None
+                rec['delta_team_min_n']=len(minima)
             summary.append(rec)
     return summary,aircraft
 
 
-def run(out,stage,dest):
+def run(out,stage,dest,next2=False):
     dest.mkdir(exist_ok=True,parents=True)
     trace=dest/'per_trial'
     trace.mkdir(exist_ok=True)
     frozen_stage='formal' if stage=='supplement' else stage
-    table=read(out/f'analysis/continuity-{frozen_stage}_freeze.json')['rows']
+    prefix='next2' if next2 else 'continuity'
+    table=read(out/f'analysis/{prefix}-{frozen_stage}_freeze.json')['rows']
     if stage=='supplement':
         table=[item for item in table if (out/stage/f'slot_{item["slot"]:02d}').is_dir()]
     summary,planes,events=[],[],[]
     groups=defaultdict(dict)
     bases=set()
+    boundaries={}
+    if next2:
+        from .admission_next2_history import batches
+        from .frozen_schedule import open_schedule
+        formal=read(out/'analysis/next2-formal_freeze.json')['rows']
+        for item in formal:
+            if item['arm']!='LD':
+                continue
+            _,frozen=open_schedule(out/'formal'/f'slot_{item["slot"]:02d}'/'gate3_freeze.json')
+            boundaries[item['block']]=batches([dict(j,release_ns=j['release_ms']*MS) for j in next(frozen)['jobs']])
     for item in table:
-        r=trial(out,stage,item,trace)
+        r=trial(out,stage,item,trace,boundaries.get(item['block']))
         summary.append(r[0])
         if r[0].get('command_base') is not None:
             assert r[0]['command_base'] not in bases
@@ -313,7 +350,7 @@ def run(out,stage,dest):
     if stage=='formal':
         comparisons,individual=[],[]
         for block,group in groups.items():
-            a,b=pairs(block,group)
+            a,b=pairs(block,group,NEXT2_PAIRS if next2 else PAIRS)
             comparisons.extend(a)
             individual.extend(b)
         emit(dest/'formal_pairs.csv',comparisons)
@@ -327,5 +364,6 @@ if __name__=='__main__':
     parser.add_argument('out',type=Path,nargs='?',default=DEFAULT)
     parser.add_argument('--stage',choices=['technical','formal','supplement'],required=True)
     parser.add_argument('--dest',type=Path)
+    parser.add_argument('--next2',action='store_true')
     a=parser.parse_args()
-    run(a.out.resolve(),a.stage,(a.dest or a.out/'analysis').resolve())
+    run(a.out.resolve(),a.stage,(a.dest or a.out/'analysis').resolve(),a.next2)

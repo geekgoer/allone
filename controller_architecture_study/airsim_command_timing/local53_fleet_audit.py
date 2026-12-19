@@ -26,6 +26,7 @@ from .speed_ac_audit import paired
 from .turn_score import spatial_score
 
 MS = 1_000_000
+UNUSED_FREQUENCY={'frequency_not_admitted','frequency_withdrawn_ready'}
 
 
 def load_slot(folder, item):
@@ -113,6 +114,14 @@ def per_lane(c, i, jobs, track, journal, contacts, origin, bounds, known):
     lane = [s for s in track if s['host_ns']>=origin]
     commands = []
     last_stamp,previous_tag = None,0
+    enabled_next={}
+    next2='fleet60_next2' in c
+    if next2:
+        following=float('inf')
+        for j in reversed(jobs):
+            if j['status'] not in UNUSED_FREQUENCY:
+                enabled_next[j['tag']]=following
+                following=j['release_ns']
     for k,j in enumerate(jobs):
         release = j['release_ms']
         nxt = jobs[k+1]['release_ms']*MS if k+1<len(jobs) else float('inf')
@@ -123,9 +132,12 @@ def per_lane(c, i, jobs, track, journal, contacts, origin, bounds, known):
         upper = e['adopted_ns']-origin if e else None
         # Compare independent machine-side adoption against a conservative
         # deadline even when the board's acknowledgement arrived late.
-        proof = bool(e and known and 'cutoff_ns' in j and e['expires_ns']==origin+j['cutoff_ns'] and
-            upper<=due and command_valid(
-            dict(j,status='adopted',adoption_upper_ns=upper),e,last_stamp,previous_tag,due))
+        enabled_due=min(j.get('cutoff_ns',j['release_ns']+55*MS),enabled_next.get(j['tag'],nxt))
+        qualifying_due=max(due,enabled_due)
+        qualified = bool(e and known and 'cutoff_ns' in j and e['expires_ns']==origin+j['cutoff_ns'] and
+            upper<=qualifying_due and command_valid(
+            dict(j,status='adopted',adoption_upper_ns=upper),e,last_stamp,previous_tag,qualifying_due))
+        proof=qualified and upper<=due
         original = j['status']
         receipt = j.get('receipt_ns')
         sampled = j.get('recovery_sample',{})
@@ -146,6 +158,9 @@ def per_lane(c, i, jobs, track, journal, contacts, origin, bounds, known):
             sample_empty=sampled.get('empty'),sample_rpc_timeout=sampled.get('timeout'),
             sample_wrong_version=sampled.get('other_version'),sample_matching=sampled.get('matching'),
             ps_service_us=j.get('ps_dpu_service_us',0)))
+        if next2:
+            commands[-1].update(enabled_due_ms=enabled_due/MS,enabled_on_time=qualified and upper<=enabled_due,
+                                enabled=j['tag'] in enabled_next)
         last_stamp = stamp if stamp is not None else last_stamp
         previous_tag = j['tag'] if e else previous_tag
     first_sim = lane[0]['sim_ns'] if lane else None

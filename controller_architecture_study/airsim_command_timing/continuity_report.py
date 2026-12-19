@@ -41,13 +41,17 @@ FIELDS=('planned','on_time','long_gap','terminal','actual_long_gap','contact','c
         'protected_moves','protected_adopted','protected_refused','early_rejected','receipt_issues')
 
 
-def main(out):
+def main(out,next2=False):
     d=out/'analysis'
     rows=load(d/'formal_trials.csv')
-    assert len(rows)==30 and sum(int(r['planned']) for r in rows)==402606
+    assert len(rows)==(35 if next2 else 30) and sum(int(r['planned']) for r in rows)==(465283 if next2 else 402606)
     complete=[r for r in rows if r.get('dispatches')]
     arms=[]
-    for arm in ('EO','ED','EP','LO','LD','LP'):
+    variants=('EP','EQ','AQ','LD','LP','LG','LQ') if next2 else ('EO','ED','EP','LO','LD','LP')
+    fields=FIELDS+('base_n','base_ok','extra_n','extra_ok','extra_adopted','enabled','extra_enabled','enabled_deadline_on_time',
+                   'frequency_admitted','frequency_not_admitted','frequency_withdrawn_ready','base_consecutive_events',
+                   'first_batch_other','q_checked','q_accepted') if next2 else FIELDS
+    for arm in variants:
         for condition in ('all','wind-','calm'):
             subset=[r for r in rows if r['arm']==arm and (condition=='all' or r['wind']==condition)]
             matched=[r for r in subset if r.get('dispatches')]
@@ -55,7 +59,9 @@ def main(out):
                 aircraft_planned=60*len(subset),aircraft_complete=60*len(matched),
                 full_timing=sum(r['all_timing']=='True' for r in matched),
                 full_clean=sum(int(r['clean'])==60 for r in matched),
-                **{k:sum(float(r[k]) for r in matched if r.get(k)) for k in FIELDS},
+                full_base_timing=sum(r.get('all_base_timing')=='True' for r in matched),
+                unobserved_aircraft=60*(len(subset)-len(matched)),
+                **{k:sum(float(r[k]) for r in matched if r.get(k)) for k in fields},
                 planned_all=sum(int(r['planned']) for r in subset),
                 avg_api_us=mean(float(r['api_us']) for r in matched) if matched else None))
     emit(d/'group_summary.csv',arms)
@@ -97,6 +103,8 @@ def main(out):
                    for k in ('delta_third_cm','delta_bend_cm')}))
     emit(d/'strict_pair_summary.csv',strict_summary)
     header=['位置','区组','方案','风况','原始需求','按期采用','断更架次','碰杆','无接触完赛','未知','DPU 毫秒','保护前移']
+    if next2:
+        header+=['基础按期','额外获准后保留','额外按期','首批其他机终止断更']
     def show(r,k):
         return r.get(k) or '—'
     lines=['# 60 机正式首跑逐场表','',
@@ -105,6 +113,8 @@ def main(out):
     for r in rows:
         vals=[show(r,k) for k in ('slot','block','arm','wind','planned','on_time','long_gap','contact','clean','unknown')]
         vals.extend((f"{float(r['api_us'])/1000:.2f}" if r.get('api_us') else '—',show(r,'protected_moves')))
+        if next2:
+            vals.extend(show(r,k) for k in ('base_ok','extra_enabled','extra_ok','first_batch_other'))
         lines.append('| '+' | '.join(vals)+' |')
     (d/'formal_trials.md').write_text('\n'.join(lines)+'\n',encoding='utf-8')
     index=[]
@@ -140,4 +150,6 @@ def main(out):
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('out',type=Path)
-    main(p.parse_args().out)
+    p.add_argument('--next2',action='store_true')
+    a=p.parse_args()
+    main(a.out,a.next2)

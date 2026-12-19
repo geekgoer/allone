@@ -26,6 +26,8 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         std::uint64_t proposal_version=0;
         std::size_t owner=0;
         unsigned lane_index=0, misses=0;
+        unsigned next_base=0, second_base=0, base_before=0;
+        bool frequency_extra=false, frequency_enabled=false;
         bool rate_core=false, rate_candidate=false;
         int rate_gate=0;
         double rate_score=0., rate_bound=-1.;
@@ -42,7 +44,23 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     const auto continuity_mode=settings.value("fleet60_continuity",std::string());
     const bool continuity_trial=!continuity_mode.empty();
     const bool ready_edf=continuity_trial && continuity_mode!="O";
-    const bool protect=continuity_mode=="P";
+    const bool protect=continuity_mode=="P" || continuity_mode=="G" || continuity_mode=="Q";
+    const bool screen_extra=continuity_mode=="G" || continuity_mode=="Q";
+    const bool next2=continuity_mode=="Q";
+    const auto next2_settings=settings.value("fleet60_next2",Json::object());
+    const bool next2_trial=!next2_settings.empty();
+    require(!screen_extra || next2_trial,"missing fleet service calibration");
+    admission_next2::Profile next2_profile;
+    if (next2_trial) {
+        next2_profile={next2_settings.at("step_ns"),next2_settings.at("infer_ns"),
+            next2_settings.at("ready_ns"),next2_settings.at("slow_ready_ns"),{}};
+        const auto& margin=next2_settings.at("margin_ns");
+        require(margin.size()==next2_profile.margin.size(),"invalid fleet service margins");
+        for (unsigned i=0;i<margin.size();++i) next2_profile.margin[i]=margin.at(i).get<Ns>();
+        require(next2_profile.infer>0 && next2_profile.step>=next2_profile.infer &&
+                next2_profile.slow_ready>=next2_profile.ready && next2_profile.ready>0,
+                "invalid fleet service calibration");
+    }
     const bool risk=settings.count("gate_risk")!=0;
     const auto risk_spec=settings.value("gate_risk",Json::object());
     const auto continuity=settings.value("recovery",Json::object());
@@ -189,7 +207,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     const auto route_finish=cfg.value("route_finish_ms",24000)*ms;
     require(!best_effort || fleet60,"overload fallback requires the fleet study");
     require(!continuity_trial || (fleet60 && !best_effort && layouts.size()==60 &&
-        (continuity_mode=="O" || continuity_mode=="D" || continuity_mode=="P")),
+        (continuity_mode=="O" || continuity_mode=="D" || protect)),
         "invalid continuity experiment settings");
     require(!fleet60 || (seven_models && base19 && calendar && segment_mode=="whole" &&
                         budget==horizon/1000 && !rotate && !elastic && !recovery_admit),
@@ -276,6 +294,8 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             w.recovery_extra=row.value("recovery_role",std::string())=="extra";
         }
         w.optional=row.value("optional",false);
+        w.frequency_extra=row.value("study_role",std::string())=="inserted";
+        w.frequency_enabled=!screen_extra || !w.frequency_extra;
         w.owner=plane;
         if (elastic) {
             const auto role=row.value("rate_role",std::string());
@@ -306,6 +326,19 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         if (wire_base) w.log["wire_id"]=wire(w.tag);
         w.log["release_ns"]=relative(w.release);
         w.log["worker"]=plane;
+    }
+    if (next2_trial) for (const auto& lane:per_plane) {
+        unsigned first=0, second=0, count=0;
+        for (auto k=lane.rbegin();k!=lane.rend();++k) {
+            auto& w=jobs[*k];
+            w.next_base=first; w.second_base=second;
+            if (!w.frequency_extra) { second=first; first=unsigned(w.tag); }
+        }
+        for (const auto k:lane) {
+            auto& w=jobs[k];
+            w.base_before=count;
+            if (!w.frequency_extra) ++count;
+        }
     }
     if (recovery_enabled) for (const auto& lane:per_plane) {
         Ns successor=0;
@@ -429,6 +462,49 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     int running_release_ms=0;
     std::uint64_t calendar_revision=0;
     std::vector<std::uint64_t> matched_versions(names.size());
+    std::array<admission_next2::State,admission_next2::lanes> next2_states{};
+    std::uint64_t next2_revision=0;
+    Ns next2_busy_start=0;
+    bool next2_planning=false;
+    struct Next2Event {
+        Ns at, available, cpu, lock_ns;
+        unsigned tag, kind, version, count;
+        std::uint64_t revision;
+        admission_next2::Verdict result;
+        unsigned edf=0, primary_donor=0;
+        Ns committed=0;
+    };
+    std::vector<Next2Event> next2_events;
+    if (next2_trial) next2_events.reserve(table.size()/5);
+    const auto window_snapshot=[&](Ns at, const Work& target, unsigned donor) {
+        using namespace admission_next2;
+        Snapshot s;
+        s.now=at;
+        s.available=next2_busy_start ? std::max(at+next2_profile.infer/2,next2_busy_start+next2_profile.step) : at;
+        s.finish=origin+route_finish;
+        s.horizon=at+212*admission_next2::ms;
+        if (donor) {
+            const auto& w=jobs[donor-1];
+            const auto tail=w.second_base ? w.second_base : w.next_base;
+            if (tail) s.horizon=std::max(s.horizon,jobs[tail-1].release+55*admission_next2::ms);
+        }
+        s.state=next2_states;
+        s.jobs.reserve(200);
+        const auto begin=std::lower_bound(jobs.begin(),jobs.end(),at-55*admission_next2::ms,
+                                         [](const Work& w,Ns t){return w.release<t;});
+        for (auto i=begin;i!=jobs.end() && i->release<s.horizon;++i) {
+            const auto& w=*i;
+            if (w.retired || w.dispatched || (!w.frequency_enabled && &w!=&target)) continue;
+            if (s.jobs.size()==max_jobs) {s.truncated=true; break;}
+            const bool visible=ready[w.owner]==&w;
+            const auto original_next=w.lane_index+1<per_plane[w.owner].size() ?
+                jobs[per_plane[w.owner][w.lane_index+1]].release : w.release+55*admission_next2::ms;
+            const auto due=std::min(original_next,visible ? w.cutoff : w.release+36*admission_next2::ms);
+            s.jobs.push_back({unsigned(w.tag),unsigned(w.owner),w.release,visible ? w.ready : 0,
+                              due,!w.frequency_extra,visible,w.next_base,w.second_base});
+        }
+        return s;
+    };
     std::vector<Ns> waiting_for_recovery(names.size());
     bool aborted=false;
     struct TransferState {Sample state{}; Ns visible=0, started=0;};
@@ -1311,6 +1387,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         std::uint64_t version=0, unconfirmed=0;
         Ns held=0;
         unsigned last_adopted_index=0;
+        unsigned last_adopted_base=0;
         unsigned previous=0;
         const auto record_receipt=[&](Work& job,const Sample& s) {
             job.log["adopt_server_ns"]=s.adopted;
@@ -1319,9 +1396,18 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             job.log["status"]=clock.latest(s.adopted)<=job.cutoff ? "adopted" : "adopted_late";
             version=s.id; held=s.adopted; unconfirmed=0;
             last_adopted_index=job.lane_index;
-            if (elastic || risk || recovery_enabled) {
+            last_adopted_base=job.base_before+unsigned(!job.frequency_extra);
+            if (elastic || risk || recovery_enabled || next2_trial) {
                 std::lock_guard<std::mutex> lock(mutex);
                 matched_versions[plane]=s.id;
+                if (next2_trial) {
+                    auto& st=next2_states[plane];
+                    st.hold=clock.earliest(s.adopted)+250*ms;
+                    st.version=unsigned(s.id); st.misses=0; st.pending=false;
+                    if (job.tag==st.b1) st.b1=0;
+                    if (job.tag==st.b2) st.b1=st.b2=0;
+                    ++next2_revision;
+                }
                 if (limit_planning) recent_state[plane]={s,now(),0};
                 if (waiting_for_recovery[plane] && job.release>=waiting_for_recovery[plane] &&
                     !job.recovery_extra && job.log["status"]=="adopted")
@@ -1632,6 +1718,55 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                         {"duration_us",(now()-started)/1000}};
                 }
             }
+            if (screen_extra && w.frequency_extra) {
+                using namespace admission_next2;
+                until(w.release-4*admission_next2::ms);
+                const auto begin=now();
+                std::unique_lock<std::mutex> lock(mutex);
+                auto at=now();
+                auto revision=next2_revision;
+                Ns available=at, cpu=0, locked=0;
+                unsigned count=0;
+                Verdict result;
+                result.reason=deadline;
+                if (!version || unconfirmed || (held && clock.earliest(held)+250*admission_next2::ms<=at)) result.reason=no_state;
+                else if (next2_planning) result.reason=already_planning;
+                else if (!aborted && at+200000<w.release) {
+                    next2_planning=true;
+                    for (unsigned retry=0;retry<2;++retry) {
+                        at=now(); revision=next2_revision;
+                        const auto snapshot=window_snapshot(at,w,0);
+                        count=unsigned(snapshot.jobs.size()); available=snapshot.available;
+                        auto split=now();
+                        locked+=split-at;
+                        lock.unlock();
+                        result=compare(snapshot,next2_profile,{Move::insert,unsigned(w.tag)});
+                        if (result.reason==accepted)
+                            result=compare(snapshot,next2_profile,{Move::insert,unsigned(w.tag)},true);
+                        cpu+=now()-split;
+                        lock.lock();
+                        if (now()>=w.release || now()-begin>2*admission_next2::ms) {result.reason=deadline; break;}
+                        if (result.reason!=accepted || revision==next2_revision) break;
+                        result.reason=stale;
+                    }
+                    next2_planning=false;
+                }
+                if (result.reason==accepted && !aborted) {
+                    w.frequency_enabled=true;
+                    w.log["frequency_admitted"]=true;
+                    ++next2_revision;
+                } else {
+                    w.retired=true;
+                    ++completed;
+                    w.log["status"]="frequency_not_admitted";
+                    w.log["retired_ns"]=relative(now());
+                }
+                next2_events.push_back({relative(at),relative(available),cpu,locked,unsigned(w.tag),0,
+                    unsigned(version),count,revision,result,0,0,relative(now())});
+                lock.unlock();
+                cv.notify_all();
+                if (!w.frequency_enabled) continue;
+            }
             bool active;
             if (editable_at_release[index]) {
                 // The donor may have started waiting before the target commits.
@@ -1692,12 +1827,13 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                 } else {
                     w.previous_adopted=held ? clock.earliest(held) : 0;
                     if (continuity_trial && held) {
-                        w.misses=w.lane_index-last_adopted_index-1;
+                        w.misses=screen_extra ? w.base_before-last_adopted_base : w.lane_index-last_adopted_index-1;
                         w.log["hold_limit_ns"]=relative(w.previous_adopted+250*ms);
                         w.log["misses_since_adoption"]=w.misses;
                     }
-                    if (continuity_trial && w.successor)
-                        w.log["next_release_ns"]=relative(w.successor);
+                    const auto following=screen_extra && w.next_base ? jobs[w.next_base-1].release : w.successor;
+                    if (continuity_trial && following)
+                        w.log["next_release_ns"]=relative(following);
                     w.cutoff=std::min(w.release+55*ms,clock.earliest(w.input.stamp)+freshness);
                     if (held) w.cutoff=std::min(w.cutoff,clock.earliest(held)+250*ms);
                     // Leave the existing eight-ms receipt window before the
@@ -1726,6 +1862,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                         if (!aborted) {
                             w.log["visible_ns"]=relative(now());
                             ready[plane]=&w;
+                            if (next2_trial) ++next2_revision;
                             cv.notify_all();
                             cv.wait(lock,[&]{return aborted || w.computed;});
                         }
@@ -1957,6 +2094,14 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                 std::lock_guard<std::mutex> lock(mutex);
                 w.retired=true;
                 ++completed;
+                if (next2_trial) {
+                    auto& st=next2_states[plane];
+                    w.log["retired_ns"]=relative(now());
+                    st.pending=unconfirmed!=0;
+                    st.misses=w.base_before+unsigned(!w.frequency_extra)-last_adopted_base;
+                    if (w.tag==st.b2) st.b1=st.b2=0;
+                    ++next2_revision;
+                }
             }
             cv.notify_all();
         }
@@ -1989,7 +2134,10 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     std::exception_ptr failure;
     try {
         std::unique_lock<std::mutex> lock(mutex);
+        bool skip_expensive_once=false;
         while (completed<jobs.size()) {
+            const bool skip_expensive=skip_expensive_once;
+            skip_expensive_once=false;
             const auto locked_at=continuity_trial ? now() : Ns(0);
             Work** next=nullptr;
             for (auto& w:ready) if (w) {
@@ -2006,17 +2154,19 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                 if (cursor<jobs.size()) for (auto& w:ready) if (w==&jobs[cursor]) next=&w;
             }
             continuity_dispatch::Choice continuity_choice;
+            admission_next2::Verdict promised;
             std::array<continuity_dispatch::Job,continuity_dispatch::max_visible> visible{};
             std::size_t visible_count=0;
             unsigned continuity_head=0;
-            Ns decision_epoch=0, search_ns=0;
+            Ns decision_epoch=0, search_ns=0, decision_unlocked=0;
             if (continuity_trial) {
                 if (cursor<jobs.size()) continuity_head=unsigned(jobs[cursor].tag);
                 // The worker holds on this request until computed. Its
                 // published input/version snapshot cannot change under us.
                 for (auto& w:ready) if (w) {
                     visible[visible_count++]={unsigned(w->tag),w->ready,w->cutoff,w->service*1000,
-                        w->previous_adopted ? w->previous_adopted+250*ms : 0,w->successor,w->misses};
+                        w->previous_adopted ? w->previous_adopted+250*ms : 0,
+                        screen_extra ? (w->next_base ? jobs[w->next_base-1].release : 0) : w->successor,w->misses};
                 }
                 decision_epoch=now();
                 if (ready_edf) {
@@ -2033,12 +2183,102 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                         rejected=true;
                     }
                     if (rejected) {
+                        if (next2_trial) ++next2_revision;
                         cv.notify_all();
                         continue;
                     }
                     continuity_choice=continuity_dispatch::choose(visible,visible_count,decision_epoch,
                                                                   origin+route_finish,protect);
                     auto chosen=continuity_choice.selected;
+                    if (next2 && continuity_choice.reason==1 && chosen) {
+                        using namespace admission_next2;
+                        const auto& target=jobs[chosen-1];
+                        auto at=now();
+                        const auto revision=next2_revision;
+                        Verdict result;
+                        result.reason=unsafe_donor;
+                        if (skip_expensive || next2_planning) result.reason=already_planning;
+                        Ns cpu=0, locked=0;
+                        unsigned count=0;
+                        if (!target.frequency_extra && !skip_expensive && !next2_planning) {
+                            next2_planning=true;
+                            const auto snapshot=window_snapshot(at,target,continuity_choice.displaced);
+                            count=unsigned(snapshot.jobs.size());
+                            const auto split=now();
+                            locked=split-at;
+                            lock.unlock();
+                            result=compare(snapshot,next2_profile,{Move::promote,chosen});
+                            if (result.reason==accepted)
+                                result=compare(snapshot,next2_profile,{Move::promote,chosen},true);
+                            cpu=now()-split;
+                            lock.lock();
+                            decision_unlocked+=now()-split;
+                            next2_planning=false;
+                            if (now()-at>700000) result.reason=deadline;
+                            if (next2_revision!=revision) result.reason=stale;
+                        }
+                        next2_events.push_back({relative(at),relative(at),cpu,locked,chosen,1,
+                            unsigned(target.input.id),count,revision,result,continuity_choice.edf,
+                            continuity_choice.displaced,relative(now())});
+                        if (result.reason==stale) {
+                            skip_expensive_once=true;
+                            continue;
+                        }
+                        if (result.reason!=accepted || now()+delivery_ns+target.service*1000>=target.cutoff) {
+                            chosen=continuity_choice.edf;
+                            continuity_choice.reason=4;
+                        } else {
+                            continuity_choice.displaced=result.donor;
+                            promised=result;
+                        }
+                    }
+                    if (screen_extra && chosen && jobs[chosen-1].frequency_extra && visible_count>1 &&
+                            !skip_expensive && !next2_planning) {
+                        using namespace admission_next2;
+                        auto& target=jobs[chosen-1];
+                        // An extra may itself be the sole remaining update before
+                        // the last confirmed command expires. Keep the ordinary
+                        // EDF/hard-check path for that case and log it separately.
+                        const auto hold=next2_states[target.owner].hold;
+                        const bool sole=hold && target.next_base && jobs[target.next_base-1].release>=hold;
+                        const auto at=now();
+                        const auto revision=next2_revision;
+                        if (!sole) {
+                            next2_planning=true;
+                            const auto snapshot=window_snapshot(at,target,0);
+                            const auto split=now();
+                            lock.unlock();
+                            auto result=compare(snapshot,next2_profile,{Move::commit,chosen});
+                            const auto cpu=now()-split;
+                            lock.lock();
+                            decision_unlocked+=now()-split;
+                            next2_planning=false;
+                            if (next2_revision!=revision) result.reason=stale;
+                            else if (now()-at>700000) result.reason=deadline;
+                            next2_events.push_back({relative(at),relative(at),cpu,split-at,chosen,2,
+                                unsigned(target.input.id),unsigned(snapshot.jobs.size()),revision,result,continuity_choice.edf,0,relative(now())});
+                            if (result.reason==stale || result.reason==deadline) {
+                                skip_expensive_once=true;
+                                continue;
+                            }
+                            if (result.reason!=accepted) {
+                                target.frequency_enabled=false;
+                                target.dispatched=true;
+                                target.computed=true;
+                                target.log["status"]="frequency_withdrawn_ready";
+                                target.log["dispatch_guard_ns"]=relative(now());
+                                ready[target.owner]=nullptr;
+                                ++next2_revision;
+                                cv.notify_all();
+                                continue;
+                            }
+                        } else {
+                            Verdict result;
+                            result.reason=accepted;
+                            next2_events.push_back({relative(at),relative(at),0,0,chosen,3,
+                                unsigned(target.input.id),0,revision,result,continuity_choice.edf,0,relative(now())});
+                        }
+                    }
                     if (chosen && now()+delivery_ns+jobs[chosen-1].service*1000>=jobs[chosen-1].cutoff) {
                         chosen=continuity_choice.edf;
                         continuity_choice.reason=3;
@@ -2297,6 +2537,16 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             auto& w=**next;
             bool segmented=false;
             *next=nullptr;
+            if (next2_trial) {
+                w.dispatched=true;
+                next2_busy_start=now();
+                next2_states[w.owner].pending=true;
+                if (continuity_choice.reason==1 && promised.donor) {
+                    auto& st=next2_states[jobs[promised.donor-1].owner];
+                    st.b1=promised.b1; st.b2=promised.b2;
+                }
+                ++next2_revision;
+            }
             if (calendar) {
                 if (cursor<jobs.size() && &w==&jobs[cursor]) {
                     if (best_effort) protected_api-=w.cost;
@@ -2308,7 +2558,8 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             }
             if (continuity_trial) {
                 const auto end=now();
-                continuity_events.push_back({relative(decision_epoch),end-locked_at,ready_edf ? search_ns : end-decision_epoch,
+                continuity_events.push_back({relative(decision_epoch),end-locked_at-decision_unlocked,next2_trial ? end-decision_epoch :
+                    ready_edf ? search_ns : end-decision_epoch,
                     continuity_head,unsigned(edf_tag),
                     unsigned(w.tag),continuity_choice.critical,continuity_choice.displaced,continuity_choice.reason,
                     continuity_choice.boundary,unsigned(continuity_tags.size()),unsigned(visible_count)});
@@ -2418,6 +2669,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
 #endif
             if (!segmented) infer_whole(w);
             lock.lock();
+            if (next2_trial) {next2_busy_start=0; ++next2_revision;}
             if (time_joint) live_api+=w.log.value("dpu_run_us",Ns(0))-w.cost;
             if (recovery_enabled && w.log.count("dpu_start_ns")) {
                 const auto start=w.log["dpu_start_ns"].get<Ns>()+origin;
@@ -2475,6 +2727,19 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                 e.displaced,e.reason,e.boundary,e.offset,e.count}));
         output["continuity"]=Json{{"mode",continuity_mode},{"events",std::move(events)},
                                  {"visible_tags",std::move(continuity_tags)}};
+    }
+    if (next2_trial) {
+        auto events=Json::array();
+        for (const auto& e:next2_events) {
+            const auto& r=e.result;
+            events.push_back(Json::array({e.at,e.available,e.cpu,e.lock_ns,e.tag,e.kind,e.version,e.count,e.revision,
+                r.reason,r.donor,r.b1,r.b2,r.affected,r.debt,r.witness,r.slack,
+                r.first_due ? relative(r.first_due) : 0,r.second_due ? relative(r.second_due) : 0,
+                r.first_finish ? relative(r.first_finish) : 0,r.second_finish ? relative(r.second_finish) : 0,
+                r.second_after_miss,r.lane_mask,e.edf,e.primary_donor,e.committed}));
+        }
+        output["continuity"]["next2"]=std::move(events);
+        output["continuity"]["profile"]=next2_settings;
     }
     return output;
 }

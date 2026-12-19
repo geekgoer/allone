@@ -88,6 +88,8 @@ def run_case(out,args,client,name,c,config,profile,adaptive=False,dispatch='sigm
         policy.update(fleet60_study=True,fleet60_best_effort=c.get('fleet60_best_effort',False))
         if 'fleet60_continuity' in c:
             policy['fleet60_continuity']=c['fleet60_continuity']
+        if 'fleet60_next2' in c:
+            policy['fleet60_next2']=c['fleet60_next2']
     if c.get('fixed_order_calendar'):
         from .fleet24 import check_calendar
         policy.update(fixed_order_calendar=True,joint_dispatch='edf')
