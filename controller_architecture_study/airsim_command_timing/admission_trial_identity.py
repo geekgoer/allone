@@ -7,10 +7,11 @@ import subprocess
 
 
 def command_base(nonce, span=8192):
-    if span not in (8192,16384):
+    if span not in (8192,16384,32768):
         raise ValueError('invalid trial command span')
     count=(1<<53)//span
-    return int.from_bytes(sha256(nonce.encode()).digest()[:5], 'big') % count * span
+    seed=int.from_bytes(sha256(nonce.encode()).digest()[:5], 'big')
+    return (1+seed%(count-1) if span==32768 else seed%count)*span
 
 
 def reconcile(board, journal, trial, origin, base=0):
@@ -21,7 +22,8 @@ def reconcile(board, journal, trial, origin, base=0):
     if width < 0:
         raise ValueError('inverted clock bracket')
     span=board.get('trial_command_span',8192)
-    if span not in (8192,16384) or (base and (base%span or base+span>(1<<53))):
+    if (span not in (8192,16384,32768) or (span==32768 and not base) or
+            (base and (base%span or base+span>(1<<53)))):
         raise ValueError('invalid trial command namespace')
     by_tag = {j['tag']: j for j in board['requests']}
     expected = defaultdict(set)

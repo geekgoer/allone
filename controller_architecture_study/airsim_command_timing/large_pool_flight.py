@@ -53,6 +53,12 @@ def settings(c,profile,adaptive,dispatch='sigma'):
 
 
 def safe_budget(c,rows,p):
+    if c.get('fleet60_study'):
+        from .fleet24 import check_calendar
+        us=1000*c['duration_ms']
+        if c.get('api_budget_us')!=us:
+            raise ValueError('fleet budget differs from the device horizon')
+        return us,check_calendar(rows,p,us)
     # A common explicit 70% time envelope. Instantaneous service and command deadlines still govern admission.
     us=min(700*c['route_finish_ms'],c.get('api_budget_us',float('inf')))
     active=[r for r in rows if not r.get('optional')]
@@ -78,6 +84,8 @@ def run_case(out,args,client,name,c,config,profile,adaptive=False,dispatch='sigm
     if jobs is None:jobs=job_grid(c,config,adaptive)
     budget,limits=safe_budget(c,jobs,profile)
     policy=settings(c,profile,adaptive,dispatch)
+    if c.get('fleet60_study'):
+        policy.update(fleet60_study=True,fleet60_best_effort=c.get('fleet60_best_effort',False))
     if c.get('fixed_order_calendar'):
         from .fleet24 import check_calendar
         policy.update(fixed_order_calendar=True,joint_dispatch='edf')

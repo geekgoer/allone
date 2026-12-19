@@ -10,7 +10,7 @@ from math import dist
 from pathlib import Path
 from statistics import median
 import subprocess
-from threading import Event
+from threading import Event, Timer
 from time import perf_counter_ns
 
 import numpy as np
@@ -193,7 +193,12 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
         if not trial_id:
             raise ValueError('isolated flight needs a trial identifier')
         isolated_process(args,folder)
-        span=16384 if joint18 and joint18.get('seven_models') and len(calendar)>=8192 else 8192
+        if joint18 and joint18.get('fleet60_study'):
+            span=32768
+            if len(calendar)>=span:
+                raise ValueError('fleet demand exceeds its command namespace')
+        else:
+            span=16384 if joint18 and joint18.get('seven_models') and len(calendar)>=8192 else 8192
         cfg['trial_command_base']=command_base(trial_id,span)
         if span!=8192:
             cfg['trial_command_span']=span
@@ -268,8 +273,11 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
                             if not audit.get('enabled') or audit.get('vehicle')!=name or audit.get('events'):
                                 raise RuntimeError('adoption journal did not reset for '+name)
                 stop=Event()
+                fleet_study=case.get('fleet60_study',False)
+                track_stop=Event() if fleet_study else stop
+                track_timer=None
                 with ThreadPoolExecutor(max_workers=len(vehicles)+int(wind is not None or synchronized)) as pool:
-                    futures=[pool.submit(collect,stop,args.sim_host,args.port,v,bool(period_window) or joint18 is not None)
+                    futures=[pool.submit(collect,track_stop,args.sim_host,args.port,v,bool(period_window) or joint18 is not None)
                              for v in vehicles]
                     wind_future=None
                     wind_records=[]
@@ -289,7 +297,8 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
                             # A large scene initializes every receiver while AirSim
                             # is still paused. This is a setup wait, before release.
                             try:
-                                first=pool.submit(board.stdout.readline).result(timeout=12 if compact else 6)
+                                first=pool.submit(board.stdout.readline).result(
+                                    timeout=24 if fleet_study else (12 if compact else 6))
                             except TimeoutError as exc:
                                 raise TimeoutError('board did not report the synchronized start') from exc
                             handshake=json.loads(first)
@@ -312,8 +321,15 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
                             if wind is not None:
                                 worker=drive_spatial_wind if isinstance(wind,dict) else drive_wind
                                 wind_future=pool.submit(worker,args,stop,origin,wind,wind_records)
+                            if fleet_study:
+                                # Raw board JSON is transferred after the
+                                # timed control loop. Bound trace size without
+                                # using the data-transfer timeout as a flight cutoff.
+                                until_ns=origin+(case['duration_ms']+500)*1_000_000
+                                track_timer=Timer(max(0.,(until_ns-perf_counter_ns())/1e9),track_stop.set)
+                                track_timer.start()
                             start=None
-                        stdout,_=board.communicate(input=start,timeout=38)
+                        stdout,_=board.communicate(input=start,timeout=85 if fleet_study else 38)
                     except subprocess.TimeoutExpired:
                         board.kill()
                         stdout,_=board.communicate()
@@ -322,6 +338,9 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
                         raise
                     finally:
                         stop.set()
+                        track_stop.set()
+                        if track_timer is not None:
+                            track_timer.cancel()
                         client.simPause(True)
                         if wind is not None:
                             failure=None

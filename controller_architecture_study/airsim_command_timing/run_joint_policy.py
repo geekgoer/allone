@@ -55,7 +55,13 @@ def score(folder, *, raw=None, cfg=None, tracks=None):
     planned = cfg['jobs']
     if len(rows) != len(planned):
         raise ValueError('incomplete reservation log')
-    expected = {i: j['model'] for i,j in enumerate(planned,1) if not j.get('optional')}
+    best_effort = cfg['joint18'].get('fleet60_best_effort',False)
+    if best_effort and (not raw.get('fleet60_best_effort') or
+                        not cfg['joint18'].get('fleet60_study')):
+        raise ValueError('wrong overload dispatcher in board result')
+    # In the overload experiment both protected and optional releases are
+    # original demand. A refused request remains in the scoring denominator.
+    expected = {i: j['model'] for i,j in enumerate(planned,1) if best_effort or not j.get('optional')}
     demand=len(expected)
     withdrawn=[]
     if 'recovery' in cfg['joint18']:

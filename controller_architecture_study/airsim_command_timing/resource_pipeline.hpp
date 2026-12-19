@@ -36,6 +36,8 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     const bool seven_models=settings.value("seven_models",false);
     const bool six_models=!seven_models && settings.count("normalizer_model")!=0;
     const bool calendar=settings.value("fixed_order_calendar",false);
+    const bool fleet60=settings.value("fleet60_study",false);
+    const bool best_effort=settings.value("fleet60_best_effort",false);
     const bool risk=settings.count("gate_risk")!=0;
     const auto risk_spec=settings.value("gate_risk",Json::object());
     const auto continuity=settings.value("recovery",Json::object());
@@ -180,7 +182,11 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     const auto& table=cfg.at("jobs");
     const auto speed_study=cfg.value("speed_study",false);
     const auto route_finish=cfg.value("route_finish_ms",24000)*ms;
-    require(layouts.size()>=1 && layouts.size()<=(restricted ? 48 : 3) && table.size()>0 &&
+    require(!best_effort || fleet60,"overload fallback requires the fleet study");
+    require(!fleet60 || (seven_models && base19 && calendar && segment_mode=="whole" &&
+                        budget==horizon/1000 && !rotate && !elastic && !recovery_admit),
+            "invalid fleet study settings");
+    require(layouts.size()>=1 && layouts.size()<=(fleet60 ? 60 : restricted ? 48 : 3) && table.size()>0 &&
             (speed_study ? route_finish>=16000*ms && route_finish<=24000*ms && horizon==route_finish+540*ms
                          : horizon==24000*ms),"invalid pipeline route");
     std::vector<std::string> names;
@@ -223,7 +229,8 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     const auto trial_id=cfg.value("trial_id",std::string());
     const auto wire_base=cfg.value("trial_command_base",std::uint64_t(0));
     const auto wire_span=cfg.value("trial_command_span",8192u);
-    require(wire_span==8192 || (seven_models && wire_span==16384),"invalid trial command span");
+    require(fleet60 ? wire_span==32768 && wire_base!=0 :
+                     wire_span==8192 || (seven_models && wire_span==16384),"invalid trial command span");
     require(!wire_base || (!trial_id.empty() && wire_base%wire_span==0 && table.size()<wire_span &&
                            wire_base<=((std::uint64_t(1)<<53)-wire_span)),"invalid trial command namespace");
     const auto wire=[&](std::uint64_t v){return v ? wire_base+v : v;};
@@ -250,6 +257,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         w.model=row.at("model");
         require(w.model>=1 && w.model<static_cast<int>(trial_models.size()) &&
                 trial_models[w.model],"unpermitted pipeline model");
+        require(!fleet60 || w.model==19,"fleet study uses model 19");
         require((!rotate && !elastic) || w.model==16,"rate rotation uses only model 16");
         w.cost=costs.at(std::to_string(w.model)).at("api_us");
         w.service=(joint || patch) ? pools[0].at(w.model-1).service :
@@ -303,6 +311,12 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             if (w.active && !w.recovery_extra) successor=w.release;
         }
     }
+    if (best_effort) for (const auto& lane:per_plane)
+        for (std::size_t k=0;k<lane.size();++k) {
+            const auto& w=jobs[lane[k]];
+            require(!k || (w.optional!=jobs[lane[k-1]].optional && w.release-jobs[lane[k-1]].release==60*ms),
+                    "invalid protected overload grid");
+        }
     if (joint || patch || restricted) {
         // Jobs can occupy the device only between release and cutoff. Bound
         // interference using reservations even when peers have no fresh state.
@@ -372,6 +386,16 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         if (!result.fits) throw std::runtime_error("fixed-order baseline fails task "+std::to_string(result.end+1));
         ends.swap(rebuild);
     }
+    // The latest safe start of each suffix protects all pending 120 ms
+    // reservations, even if the next protected input has not arrived yet.
+    std::vector<CalendarTime> protected_start(best_effort ? jobs.size()+1 : 0,
+                                              std::numeric_limits<CalendarTime>::max());
+    if (best_effort) for (std::size_t i=jobs.size();i-->0;) {
+        const auto reserved=slot(i,jobs[i].active ? jobs[i].service : 0);
+        protected_start[i]=reserved.service ?
+            std::min(reserved.due-1,protected_start[i+1])-reserved.service : protected_start[i+1];
+    }
+    Ns protected_api=required;
     std::mutex mutex;
     std::condition_variable cv;
     std::vector<Work*> ready(names.size());
@@ -1598,7 +1622,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             } else {
                 active=w.active;
             }
-            if (!active) {
+            if (!active && !best_effort) {
                 w.log["status"]=w.recovery_withdrawn ? "recovery_withdrawn" :
                                 transferred[index] ? "recovery_transferred" : "unused_opportunity";
                 {std::lock_guard<std::mutex> lock(mutex); w.retired=true; ++completed;}
@@ -1648,6 +1672,10 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                     w.previous_adopted=held ? clock.earliest(held) : 0;
                     w.cutoff=std::min(w.release+55*ms,clock.earliest(w.input.stamp)+freshness);
                     if (held) w.cutoff=std::min(w.cutoff,clock.earliest(held)+250*ms);
+                    // Leave the existing eight-ms receipt window before the
+                    // next protected release on this aircraft.
+                    if (best_effort && w.optional && w.successor)
+                        w.cutoff=std::min(w.cutoff,w.successor-8*ms);
                     w.log["cutoff_ns"]=relative(w.cutoff);
                     w.log["ready_ns"]=relative(w.ready);
                     w.log["sample_server_ns"]=w.input.stamp;
@@ -1940,9 +1968,33 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                                            : std::tie(w->ready,w->tag)<std::tie((*next)->ready,(*next)->tag))) next=&w;
             }
             if (calendar) {
-                while (cursor<jobs.size() && (jobs[cursor].retired || ((risk || recovery_enabled) && jobs[cursor].dispatched))) ++cursor;
+                while (cursor<jobs.size() && ((best_effort && jobs[cursor].optional) ||
+                       jobs[cursor].retired || ((risk || recovery_enabled) && jobs[cursor].dispatched))) {
+                    if (best_effort && jobs[cursor].active) protected_api-=jobs[cursor].cost;
+                    ++cursor;
+                }
                 next=nullptr;
                 if (cursor<jobs.size()) for (auto& w:ready) if (w==&jobs[cursor]) next=&w;
+            }
+            if (best_effort && !next) {
+                for (auto& w:ready) if (w && w->optional &&
+                    (!next || std::tie(w->cutoff,w->ready,w->tag)<std::tie((*next)->cutoff,(*next)->ready,(*next)->tag)))
+                    next=&w;
+                if (next) {
+                    auto& candidate=**next;
+                    const auto finish=relative(now())/1000+candidate.service;
+                    const char* rejected=spent+protected_api+candidate.cost>budget ? "optional_api_reserved" :
+                        finish>=relative(candidate.cutoff-delivery_ns)/1000 ? "late_before_dpu" :
+                        finish>protected_start[cursor] ? "optional_protected_suffix" : nullptr;
+                    if (rejected) {
+                        candidate.log["status"]=rejected;
+                        candidate.log["protected_api_remaining_us"]=protected_api;
+                        *next=nullptr;
+                        candidate.computed=true;
+                        cv.notify_all();
+                        continue;
+                    }
+                }
             }
             if (!next) { cv.wait(lock); continue; }
             std::array<joint_policy::Ready,3> group{};
@@ -2171,7 +2223,10 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             bool segmented=false;
             *next=nullptr;
             if (calendar) {
-                if (&w==&jobs[cursor]) ++cursor;
+                if (cursor<jobs.size() && &w==&jobs[cursor]) {
+                    if (best_effort) protected_api-=w.cost;
+                    ++cursor;
+                }
                 if (risk || recovery_enabled) w.dispatched=true;
                 if (window_guard) running_release_ms=release_millis(w);
                 busy_until=relative(now())/1000+w.service;
@@ -2184,10 +2239,10 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
             }
             if (dispatch_audit) {
                 w.dispatch_choice=decision_cost;
-                if (count>1) {
+                if (count>1 && !restricted) {
                     w.dispatch_start=decision_start;
                     w.dispatch_count=count;
-                    if (!restricted) for (int i=0;i<count;++i)
+                    for (int i=0;i<count;++i)
                         w.dispatch_jobs.push_back({tags[i],cutoffs[i],readiness[i],group[i]});
                 }
             }
@@ -2325,5 +2380,10 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         {"server_origin_ns",clock.server_cutoff(origin)},{"dpu_us",spent},{"requests",rows},
         {"dpu",dpu.identity()},{"pipeline",true},{"ready_policy",policy},{"joint_dispatch",dispatch_mode}};
     if (wire_span!=8192) output["trial_command_span"]=wire_span;
+    if (fleet60) {
+        output["fleet60_study"]=true;
+        output["fleet60_best_effort"]=best_effort;
+        output["budget_us"]=budget;
+    }
     return output;
 }

@@ -187,7 +187,9 @@ def freeze(folder,rows,stage,step,profile_path=None,**details):
     copyfile(profile_path or OLD/'profile/profile.json',folder/'profile/profile.json')
     profile=read(folder/'profile/profile.json')
     for r in rows:
-        checked=check_calendar(r['jobs'],profile,BUDGET_US)
+        c=r['case']
+        budget=c['api_budget_us'] if c.get('fleet60_study') else BUDGET_US
+        checked=check_calendar(r['jobs'],profile,budget)
         r['admission']={k:v for k,v in checked.items() if k!='rows'}
     sources=('gate3_timing.py','gate3_timing_audit.py','resource_pipeline.hpp','run_joint_policy.py')
     identity={name:digest(Path(__file__).with_name(name)) for name in sources}
