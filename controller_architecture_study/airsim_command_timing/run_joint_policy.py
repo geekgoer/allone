@@ -63,6 +63,15 @@ def score(folder, *, raw=None, cfg=None, tracks=None):
     # original demand. A refused request remains in the scoring denominator.
     expected = {i: j['model'] for i,j in enumerate(planned,1) if best_effort or not j.get('optional')}
     demand=len(expected)
+    if cfg['joint18'].get('fleet48_mode'):
+        if raw.get('fleet48_mode')!=cfg['joint18']['fleet48_mode']:
+            raise ValueError('wrong 48-aircraft experiment mode')
+        for j,p in zip(rows,planned,strict=True):
+            if j['status']=='fleet48_not_committed':
+                d=j['fleet48_feedback']
+                if ('feedback_edge' not in p or d['kept'] or 'input_begin_ns' in j or 'dpu_start_ns' in j):
+                    raise ValueError('invalid uncommitted frequency slot')
+                expected.pop(j['tag'])
     withdrawn=[]
     if 'recovery' in cfg['joint18']:
         for j,p in zip(rows,planned):
@@ -210,7 +219,7 @@ def score(folder, *, raw=None, cfg=None, tracks=None):
         if (row['tag'],row['vehicle'],row['release_ms'])!=(tag,job['vehicle'],job['release_ms']):
             raise ValueError('reservation identity mismatch')
         if tag not in expected:
-            if row['status'] not in ('unused_opportunity','recovery_withdrawn','recovery_transferred') or 'dpu_start_ns' in row:
+            if row['status'] not in ('unused_opportunity','recovery_withdrawn','recovery_transferred','fleet48_not_committed') or 'dpu_start_ns' in row:
                 raise ValueError('unplanned dispatch')
             continue
         if row['model']!=expected[tag] or row.get('inferred_model',row['model'])!=expected[tag]:

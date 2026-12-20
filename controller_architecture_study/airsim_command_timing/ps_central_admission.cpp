@@ -28,6 +28,7 @@
 #ifdef FALCON_SEVEN_SEGMENTS
 #include "seven_segment/split_dpu.hpp"
 #include "seven_segment/yield_policy.hpp"
+#include "seven_segment/phase_yield.hpp"
 namespace segment {
 #include "cut_specs.inc"
 }
@@ -149,6 +150,7 @@ bool read_sample(rpc::client& rpc, const std::string& vehicle, std::uint64_t exp
 #endif
 #ifdef FALCON_RESOURCE_PIPELINE
 #include "fleet24_calendar.hpp"
+#include "fleet48_feedback.hpp"
 #include "hetero_window.hpp"
 #include "recovery_slack.hpp"
 #include "resource_pipeline.hpp"

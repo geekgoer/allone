@@ -193,7 +193,7 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
         if not trial_id:
             raise ValueError('isolated flight needs a trial identifier')
         isolated_process(args,folder)
-        if joint18 and joint18.get('fleet60_study'):
+        if joint18 and (joint18.get('fleet60_study') or joint18.get('fleet48_mode')):
             span=32768
             if len(calendar)>=span:
                 raise ValueError('fleet demand exceeds its command namespace')
@@ -273,7 +273,7 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
                             if not audit.get('enabled') or audit.get('vehicle')!=name or audit.get('events'):
                                 raise RuntimeError('adoption journal did not reset for '+name)
                 stop=Event()
-                fleet_study=case.get('fleet60_study',False)
+                fleet_study=case.get('fleet60_study',False) or case.get('fleet48_mode')
                 track_stop=Event() if fleet_study else stop
                 track_timer=None
                 with ThreadPoolExecutor(max_workers=len(vehicles)+int(wind is not None or synchronized)) as pool:
@@ -283,7 +283,13 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
                     wind_records=[]
                     origin=None
                     first=''
+                    trace_sensors=None
                     try:
+                        if case.get('parallel48_trace'):
+                            from .parallel48_segment_trace import begin_route
+                            trace=case['parallel48_trace']
+                            trace_sensors=begin_route(client,cfg,vehicles,trace.get('delay_vehicle'),
+                                trace.get('delay_tag'),trace.get('steps',0))
                         if not synchronized:
                             client.simPause(False)
                         compact=len(vehicles)>24
@@ -342,6 +348,12 @@ def fly(args, client, folder, case, calendar, budget, order_probe=0, observation
                         if track_timer is not None:
                             track_timer.cancel()
                         client.simPause(True)
+                        if trace_sensors is not None:
+                            from .parallel48_segment_trace import finish
+                            try:
+                                finish(client,trace_sensors,folder/'physical_trace.csv',origin)
+                            except Exception as error:
+                                write_json(folder/'physical_trace_error.json',dict(error=repr(error)))
                         if wind is not None:
                             failure=None
                             try:

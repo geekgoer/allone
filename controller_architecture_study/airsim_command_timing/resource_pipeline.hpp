@@ -40,6 +40,8 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     const bool six_models=!seven_models && settings.count("normalizer_model")!=0;
     const bool calendar=settings.value("fixed_order_calendar",false);
     const bool fleet60=settings.value("fleet60_study",false);
+    const auto fleet48=settings.value("fleet48_mode",std::string());
+    const bool fleet48_trial=!fleet48.empty();
     const bool best_effort=settings.value("fleet60_best_effort",false);
     const auto continuity_mode=settings.value("fleet60_continuity",std::string());
     const bool continuity_trial=!continuity_mode.empty();
@@ -78,6 +80,21 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
 #ifdef FALCON_SEVEN_SEGMENTS
     const bool segment_mechanism=continuity.value("segment_mechanism",false);
     const bool segment_shadow=continuity.value("segment_shadow",false);
+    const auto phase_policy=continuity.value("segment_phase",Json::object());
+    const bool phase_segment=!phase_policy.empty();
+    const auto phase_step=phase_policy.value("step_us",3000);
+    const auto phase_delivery=phase_policy.value("delivery_us",1400);
+    const auto phase_error=phase_policy.value("phase_error_us",1500);
+    const auto phase_drift=phase_policy.value("drift_us_per_step",0.);
+    const auto phase_short_loss=phase_policy.value("short_loss",0.);
+    const auto phase_long_loss=phase_policy.value("long_loss",0.);
+    const auto phase_resolution=phase_policy.value("resolution",0.);
+    const bool phase_physical=phase_policy.value("physical_evidence",false);
+    require(!phase_segment || (segment_mode=="yield" && phase_step>=1000 && phase_step<=10000 &&
+        phase_delivery>=0 && phase_delivery<=6000 && phase_error>=0 && phase_error<=10000 &&
+        std::isfinite(phase_drift) && phase_drift>=0. && std::isfinite(phase_resolution) && phase_resolution>=0. &&
+        std::isfinite(phase_short_loss) && phase_short_loss>=0. && std::isfinite(phase_long_loss) && phase_long_loss>=0. &&
+        (!phase_physical || phase_policy.value("evidence_id",std::string()).size()>0)),"invalid segment physical-phase policy");
     const int segment_ready_us=continuity.value("segment_ready_prediction_us",4700);
     const Ns segment_first_us=continuity.value("segment_window_start_us",0);
     const Ns segment_last_us=continuity.value("segment_window_end_us",std::numeric_limits<int>::max());
@@ -206,12 +223,16 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     const auto speed_study=cfg.value("speed_study",false);
     const auto route_finish=cfg.value("route_finish_ms",24000)*ms;
     require(!best_effort || fleet60,"overload fallback requires the fleet study");
-    require(!continuity_trial || (fleet60 && !best_effort && layouts.size()==60 &&
+    require(!continuity_trial || ((fleet60 && layouts.size()==60 || fleet48_trial) && !best_effort &&
         (continuity_mode=="O" || continuity_mode=="D" || protect)),
         "invalid continuity experiment settings");
     require(!fleet60 || (seven_models && base19 && calendar && segment_mode=="whole" &&
                         budget==horizon/1000 && !rotate && !elastic && !recovery_admit),
             "invalid fleet study settings");
+    require(!fleet48_trial || (!fleet60 && seven_models && base19 && calendar && segment_mode=="whole" &&
+            budget==horizon/1000 && (layouts.size()==3 || layouts.size()==48) && !rotate && !elastic && !recovery_admit &&
+            (fleet48=="fixed" || fleet48=="route" || fleet48=="online") &&
+            (continuity_mode=="D" || continuity_mode=="O")),"invalid 48-aircraft experiment settings");
     require(layouts.size()>=1 && layouts.size()<=(fleet60 ? 60 : restricted ? 48 : 3) && table.size()>0 &&
             (speed_study ? route_finish>=16000*ms && route_finish<=24000*ms && horizon==route_finish+540*ms
                          : horizon==24000*ms),"invalid pipeline route");
@@ -255,7 +276,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
     const auto trial_id=cfg.value("trial_id",std::string());
     const auto wire_base=cfg.value("trial_command_base",std::uint64_t(0));
     const auto wire_span=cfg.value("trial_command_span",8192u);
-    require(fleet60 ? wire_span==32768 && wire_base!=0 :
+    require(fleet60 || fleet48_trial ? wire_span==32768 && wire_base!=0 :
                      wire_span==8192 || (seven_models && wire_span==16384),"invalid trial command span");
     require(!wire_base || (!trial_id.empty() && wire_base%wire_span==0 && table.size()<wire_span &&
                            wire_base<=((std::uint64_t(1)<<53)-wire_span)),"invalid trial command namespace");
@@ -284,6 +305,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         require(w.model>=1 && w.model<static_cast<int>(trial_models.size()) &&
                 trial_models[w.model],"unpermitted pipeline model");
         require(!fleet60 || w.model==19,"fleet study uses model 19");
+        require(fleet48!="online" || w.model==19,"online period experiment uses model 19");
         require((!rotate && !elastic) || w.model==16,"rate rotation uses only model 16");
         w.cost=costs.at(std::to_string(w.model)).at("api_us");
         w.service=(joint || patch) ? pools[0].at(w.model-1).service :
@@ -1389,6 +1411,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         unsigned last_adopted_index=0;
         unsigned last_adopted_base=0;
         unsigned previous=0;
+        bool feedback_active=false;
         const auto record_receipt=[&](Work& job,const Sample& s) {
             job.log["adopt_server_ns"]=s.adopted;
             job.log["adoption_upper_ns"]=relative(clock.latest(s.adopted));
@@ -1431,6 +1454,72 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         for (unsigned k=0;k<lane.size();++k) {
             const unsigned index=lane[k];
             auto& w=jobs[index];
+            if (fleet48=="online" && table[index].count("feedback_edge")) {
+                // Every edge is included in the admitted worst-case calendar.
+                // Selecting it consumes its own position, never a peer's base update.
+                const int edge=table[index].at("feedback_edge");
+                require(edge>=0 && edge<=3 && w.frequency_extra,"invalid frequency edge");
+                until(w.release-8*ms);
+                const auto began=now();
+                Sample s{};
+                bool seen=false;
+                if (version && !unconfirmed && began<w.release-2*ms) try {
+                    seen=read_owned(link,names[plane],version,s);
+                } catch (const std::exception&) {}
+                if (!seen && version && !unconfirmed && now()<w.release-4*ms) try {
+                    seen=read_owned(link,names[plane],version,s);
+                } catch (const std::exception&) {}
+                const auto observed=now();
+                const bool valid=seen && s.id==version && s.adopted==held &&
+                    clock.latest(s.stamp)<=observed && observed-clock.earliest(s.stamp)<=freshness;
+                fleet48_feedback::Observation o{0.,0.,0.,0.,0.,false};
+                if (valid) {
+                    const auto& g=settings.at("fleet48_gates").at(plane);
+                    const auto eta=[&](const Json& x){
+                        const double dx=s.position[0]-x.at(0).get<double>(), dy=s.position[1]-x.at(1).get<double>();
+                        const double nx=x.at(2),ny=x.at(3);
+                        return -(dx*nx+dy*ny)/std::max(.3,s.velocity[0]*nx+s.velocity[1]*ny);
+                    };
+                    o.eta2=eta(g.at(0)); o.eta3=eta(g.at(1));
+                    const auto& x=g.at(1);
+                    const double dx=s.position[0]-x.at(0).get<double>(),dy=s.position[1]-x.at(1).get<double>();
+                    const double nx=x.at(2),ny=x.at(3);
+                    const double h=std::max(0.,std::min(.25,o.eta3));
+                    o.projected=-ny*(dx+h*s.velocity[0])+nx*(dy+h*s.velocity[1]);
+                    const auto ref=guides[plane].evaluate(std::max(0.,(s.position[0]-start_x[plane])/forward[plane]));
+                    o.ey=s.position[1]-ref.position[1];
+                    o.slope=s.velocity[1]-ref.velocity[1]*s.velocity[0]/forward[plane]; o.valid=true;
+                }
+                bool wanted=fleet48_feedback::choose(edge,o,continuity.value("half_width_m",.5),feedback_active);
+                const auto lock_begin=now();
+                std::unique_lock<std::mutex> lock(mutex);
+                const auto checked=now();
+                const auto first=cursor;
+                std::size_t scanned=0;
+                bool fits=false;
+                const bool protected_fallback=edge==1 || edge==2;
+                if (wanted && valid && !aborted && matched_versions[plane]==version && checked+ms<w.release &&
+                    index>=first && index-first<256 && held && clock.earliest(held)+250*ms>w.release+55*ms) {
+                    // Check the current backlog against the full admitted envelope until its completion re-joins.
+                    const auto result=fleet24::check(ends,first,index,std::max(busy_until,relative(checked)/1000),[&](std::size_t i){
+                        if (i-first>=256) return fleet24::Slot{0,0,1};
+                        const auto& x=jobs[i];
+                        return slot(i,x.active && !x.retired && !x.dispatched ? x.service:0);
+                    },rebuild);
+                    scanned=rebuild.size(); fits=result.fits && now()+ms<w.release;
+                }
+                const bool keep=wanted && (fits || (!valid && protected_fallback && checked<w.release));
+                feedback_active=keep;
+                if (!keep) {w.active=false; w.retired=true; ++completed; w.log["status"]="fleet48_not_committed";}
+                const auto committed=now();
+                lock.unlock(); cv.notify_all();
+                w.log["fleet48_feedback"]={{"edge",edge},{"valid",valid},{"version",version},{"seen_ns",relative(observed)},
+                    {"sample_server_ns",valid?s.stamp:0},{"eta2_s",o.eta2},{"eta3_s",o.eta3},{"ey_m",o.ey},{"slope_mps",o.slope},
+                    {"projected_gate3_m",o.projected},{"wanted",wanted},{"fits",fits},{"kept",keep},{"scanned",scanned},
+                    {"at_ns",relative(began)},{"commit_ns",relative(committed)},{"cpu_us",(committed-observed)/1000},
+                    {"lock_us",(committed-checked)/1000},{"lock_wait_us",(checked-lock_begin)/1000}};
+                if (!keep) continue;
+            }
             for (const auto pair:transfer_events[index]) {
                 auto& group=transfers[pair.first];
                 const auto member=pair.second;
@@ -2614,12 +2703,55 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
                             origin/1000+ends[split_peer],segment_guard,visible/1000,
                             Ns(front.api_begin/1000),Ns(front.api_end/1000),dispatch_weight(w),dispatch_weight(peer)};
                         const auto decision=segment::decide_tail(inputs,300.);
+                        bool allow=decision.yield;
                         w.log["segment_yield_check"]={{"peer",peer.tag},{"boundary_ns",relative(at)},
                             {"new_during_prefix",decision.new_during_prefix},{"continue_fits",decision.continuation_fits},
                             {"insert_fits",decision.insertion_fits},{"benefit_us",decision.benefit_us},
                             {"long_weight",inputs.long_weight},{"peer_weight",inputs.peer_weight},
                             {"peer_visible_ns",relative(visible)}};
-                        if (decision.yield && spent+w.cost+peer.cost<=budget) {
+                        if (phase_segment) {
+                            // Forecast from the last known adoption, which is a noisy take-phase witness.
+                            // The phase gate never relaxes original freshness or device cutoffs.
+                            const auto crosses=[&](const Work& item, double early, double late) {
+                                if (!item.input.adopted) return 0.;
+                                const auto lo=clock.earliest(item.input.adopted)/1000.;
+                                const auto hi=clock.latest(item.input.adopted)/1000.;
+                                const auto drift=std::max(0.,late-lo)/phase_step*phase_drift;
+                                return segment::phase_crossing(early+phase_delivery,late+phase_delivery,
+                                        lo-phase_error-drift,hi+phase_error+drift,phase_step);
+                            };
+                            const auto continued_long=inputs.now_us+inputs.tail_us;
+                            const auto continued_peer=continued_long+inputs.peer_service_us;
+                            const auto inserted_peer=inputs.now_us+inputs.peer_service_us;
+                            const auto inserted_long=inserted_peer+inputs.resumed_tail_us;
+                            const auto peer_p=crosses(peer,inserted_peer,continued_peer);
+                            const auto long_p=crosses(w,continued_long,inserted_long);
+                            // Reject if another known ready job can change the queue ahead of this pair.
+                            // After the peer, force rejoin with the admitted calendar, including its successors.
+                            bool other_ready=false;
+                            for (const auto* r:ready) if (r && r!=&peer) other_ready=true;
+                            const auto lookahead=[&](const Work& item) {
+                                unsigned n=0;
+                                const auto& lane=per_plane[item.owner];
+                                for (unsigned i=item.lane_index+1;i<lane.size() && n<2;++i) {
+                                    const auto& future=jobs[lane[i]];
+                                    if (!future.active || future.frequency_extra || future.recovery_extra) continue;
+                                    if (ends[lane[i]]>=relative(future.release)/1000+freshness/1000-6000) return false;
+                                    ++n;
+                                }
+                                return n==2;
+                            };
+                            const auto suffix=decision.insertion_fits && !other_ready && lookahead(w) && lookahead(peer);
+                            const auto pick=segment::phase_yield(decision.new_during_prefix,decision.continuation_fits,
+                                decision.insertion_fits,suffix,peer_p,long_p,phase_short_loss,phase_long_loss,
+                                phase_resolution,phase_physical && w.input.adopted && peer.input.adopted);
+                            allow=pick.insert;
+                            auto& log=w.log["segment_yield_check"];
+                            log["phase"]={{"short_cross_probability",peer_p},{"long_cross_probability",long_p},
+                                {"gain",pick.gain},{"protected_suffix",suffix},{"other_ready",other_ready},
+                                {"calibrated_loss",phase_physical},{"selected",allow}};
+                        }
+                        if (allow && spent+w.cost+peer.cost<=budget) {
                             yielded=&peer;
                             ready[peer.owner]=nullptr;
                             peer.dispatched=true;
@@ -2720,6 +2852,7 @@ Json run_resource_pipeline(rpc::client& main_rpc, const std::string& host, int p
         output["fleet60_best_effort"]=best_effort;
         output["budget_us"]=budget;
     }
+    if (fleet48_trial) { output["fleet48_mode"]=fleet48; output["budget_us"]=budget; }
     if (continuity_trial) {
         auto events=Json::array();
         for (const auto& e:continuity_events)

@@ -53,7 +53,7 @@ def settings(c,profile,adaptive,dispatch='sigma'):
 
 
 def safe_budget(c,rows,p):
-    if c.get('fleet60_study'):
+    if c.get('fleet60_study') or c.get('fleet48_mode'):
         from .fleet24 import check_calendar
         us=1000*c['duration_ms']
         if c.get('api_budget_us')!=us:
@@ -90,6 +90,9 @@ def run_case(out,args,client,name,c,config,profile,adaptive=False,dispatch='sigm
             policy['fleet60_continuity']=c['fleet60_continuity']
         if 'fleet60_next2' in c:
             policy['fleet60_next2']=c['fleet60_next2']
+    if c.get('fleet48_mode'):
+        policy.update(fleet48_mode=c['fleet48_mode'],fleet48_gates=c['fleet48_gates'],
+                      fleet60_continuity=c.get('fleet48_dispatch','D'))
     if c.get('fixed_order_calendar'):
         from .fleet24 import check_calendar
         policy.update(fixed_order_calendar=True,joint_dispatch='edf')

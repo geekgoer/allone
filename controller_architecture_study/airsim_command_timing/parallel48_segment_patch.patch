@@ -1,0 +1,417 @@
+--- a/Plugins/AirSim/Source/AirLib/include/common/falcon_features/feature_telemetry.hpp
++++ b/Plugins/AirSim/Source/AirLib/include/common/falcon_features/feature_telemetry.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "features.hpp"
++#include "common/parallel48_segment_trace.hpp"
+ #include <cmath>
+ #include <map>
+ #include <memory>
+@@ -70,6 +71,7 @@
+     void capture(const psfeatures::State& state, std::uint64_t sample_ns, std::uint64_t adopted,
+                  std::uint64_t adopted_ns) {
+         std::lock_guard<std::mutex> lock(mutex_);
++        parallel48_trace::add("sample",parallel48_trace::ptr(this),adopted,0,sample_ns);
+         state_=state;
+         sample_ns_=sample_ns;
+         adopted_=adopted;
+@@ -84,6 +86,8 @@
+         pending_={};
+     }
+     bool put(const Command& command, std::uint64_t now) {
++        parallel48_trace::add("rpc_receive",parallel48_trace::ptr(this),
++            command.id,command.previous,now,command.expires);
+         if (!command.id || command.id<=command.previous || now>=command.expires ||
+             command.rates[3]<0.f || command.rates[3]>1.f) return false;
+         for (float x:command.rates) if (!std::isfinite(x)) return false;
+@@ -92,14 +96,27 @@
+             command.previous==adopted_ && !pending_.id;
+         if (audit_) receipts_.push_back({command.id,command.previous,now,command.expires,0,0,accepted});
+         if (accepted) pending_=command;
++        parallel48_trace::add(accepted?"queued":"rejected",parallel48_trace::ptr(this),
++            command.id,command.previous,sample_ns_,command.expires,0,{});
++        if (accepted) parallel48_trace::add("receive_stamp",parallel48_trace::ptr(this),
++            command.id,command.previous,now,command.expires);
+         return accepted;
+     }
+     Command take(std::uint64_t now) {
+         std::lock_guard<std::mutex> lock(mutex_);
+         const auto command=pending_;
++        parallel48_trace::add("take_poll",parallel48_trace::ptr(this),
++            command.id,command.previous,now,command.expires);
++        if (now<command.expires && parallel48_trace::defer(parallel48_trace::ptr(this),command.id)) {
++            parallel48_trace::add("diagnostic_defer",parallel48_trace::ptr(this),command.id);
++            return Command{};
++        }
+         pending_={};
+         if (audit_ && command.id && !receipts_.empty() && receipts_.back().id==command.id)
+             receipts_.back().taken=now;
++        if (command.id) parallel48_trace::add(
++            now<command.expires?"take_remove":"expired_remove",parallel48_trace::ptr(this),
++            command.id,command.previous,now,command.expires);
+         return now<command.expires ? command : Command{};
+     }
+     std::string packet(const std::string& vehicle) {
+--- /dev/null
++++ b/Plugins/AirSim/Source/AirLib/include/common/parallel48_segment_trace.hpp
+@@ -0,0 +1,128 @@
++#pragma once
++#include "common/tagged_trace.hpp"
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <initializer_list>
++#include <limits>
++#include <locale>
++#include <mutex>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <vector>
++namespace parallel48_trace {
++using U = std::uint64_t;
++constexpr std::size_t capacity=750000; // 3 quadrotors, 38s at nominal 3ms, plus headroom
++constexpr std::size_t chunk_limit=4096;
++struct Row {
++    U frame, wall_ns, body, sensor, id, previous, sample_ns, expires_ns;
++    const char* stage;
++    unsigned rotor;
++    std::array<double,8> values;
++};
++struct Buffer {
++    std::mutex mutex;
++    std::vector<Row> rows;
++    std::atomic<bool> enabled{false};
++    U lost=0, origin=0, delay_id=0, delay_sensor=0, last_defer_frame=0;
++    unsigned delay_remaining=0;
++};
++inline Buffer& buffer() { static Buffer b; return b; }
++inline std::atomic<U>& sequence() { static std::atomic<U> s{0}; return s; }
++inline U& frame() { static thread_local U f=0; return f; }
++inline U& body() { static thread_local U b=0; return b; }
++inline U ptr(const void* p) { return reinterpret_cast<std::uintptr_t>(p); }
++struct BodyScope {
++    U old;
++    explicit BodyScope(const void* p) : old(body()) { body()=ptr(p); }
++    ~BodyScope() { body()=old; }
++    BodyScope(const BodyScope&)=delete;
++    BodyScope& operator=(const BodyScope&)=delete;
++};
++inline bool active() { return buffer().enabled.load(std::memory_order_relaxed); }
++inline void begin(U origin) {
++    auto& b=buffer();
++    std::lock_guard<std::mutex> lock(b.mutex);
++    if (b.enabled) throw std::runtime_error("trace already active");
++    b.rows.clear(); b.rows.reserve(capacity); b.lost=0; b.origin=origin;
++    b.delay_id=0; b.delay_sensor=0; b.delay_remaining=0; b.last_defer_frame=0;
++    b.enabled=true;
++}
++inline void set_origin(U origin) {
++    auto& b=buffer();
++    std::lock_guard<std::mutex> lock(b.mutex);
++    if (!b.enabled || !origin || (b.origin && b.origin!=origin))
++        throw std::runtime_error("trace origin mismatch");
++    b.origin=origin;
++}
++inline void add(const char* stage, U sensor=0, U id=0, U prev=0, U sample=0,
++                U expires=0, unsigned rotor=0, std::initializer_list<double> values={}) {
++    if (!active()) return;
++    const auto wall=falcon_trace::now_ns();
++    auto& b=buffer();
++    std::lock_guard<std::mutex> lock(b.mutex);
++    if (!b.enabled) return;
++    if (b.rows.size()>=capacity || values.size()>8) { ++b.lost; return; }
++    Row r{frame(),wall,body(),sensor,id,prev,sample,expires,stage,rotor,{}};
++    std::copy(values.begin(),values.end(),r.values.begin());
++    b.rows.push_back(r);
++}
++inline void delay(U sensor, U id, unsigned steps) {
++    auto& b=buffer();
++    std::lock_guard<std::mutex> lock(b.mutex);
++    if (!b.enabled || !sensor || !id || steps>2 || b.delay_id)
++        throw std::runtime_error("one diagnostic command; only 0-2 steps");
++    b.delay_sensor=sensor; b.delay_id=id; b.delay_remaining=steps;
++}
++inline bool defer(U sensor, U id) {
++    if (!active() || !id || !frame() || !body()) return false;
++    auto& b=buffer();
++    std::lock_guard<std::mutex> lock(b.mutex);
++    if (!b.enabled || id!=b.delay_id || sensor!=b.delay_sensor) return false;
++    if (b.last_defer_frame==frame()) return true;
++    if (!b.delay_remaining) return false;
++    --b.delay_remaining;
++    b.last_defer_frame=frame();
++    return true;
++}
++// The executor may be restarted; the counter never depends on a thread's lifetime.
++// RPC and rendering threads have frame=0. A failed World::update has no end marker.
++struct WorldScope {
++    explicit WorldScope(U sim_ns) {
++        frame()=sequence().fetch_add(1,std::memory_order_relaxed)+1;
++        body()=0;
++        add("world_step",0,0,0,sim_ns);
++    }
++    void complete() { add("world_step_end"); }
++    ~WorldScope() { body()=0; frame()=0; }
++    WorldScope(const WorldScope&)=delete;
++    WorldScope& operator=(const WorldScope&)=delete;
++};
++inline std::vector<U> stop() {
++    auto& b=buffer();
++    std::lock_guard<std::mutex> lock(b.mutex);
++    b.enabled=false;
++    return {b.origin,b.lost,static_cast<U>(b.rows.size()),capacity,
++            b.delay_id,b.delay_remaining,static_cast<U>(sizeof(Row))};
++}
++inline std::string read_chunk(U offset, U count) {
++    auto& b=buffer();
++    std::lock_guard<std::mutex> lock(b.mutex);
++    if (b.enabled || offset>b.rows.size() || !count || count>chunk_limit ||
++        count>b.rows.size()-offset) throw std::runtime_error("invalid stopped trace range");
++    std::ostringstream out;
++    out.imbue(std::locale::classic());
++    out.precision((std::numeric_limits<double>::max_digits10));
++    for (U i=offset;i<offset+count;++i) {
++        const auto& r=b.rows[static_cast<std::size_t>(i)];
++        out<<r.frame<<','<<r.wall_ns<<','<<r.body<<','<<r.sensor<<','<<r.id<<','<<r.previous
++           <<','<<r.sample_ns<<','<<r.expires_ns<<','<<r.stage<<','<<r.rotor;
++        for(double x:r.values) out<<','<<x;
++        out<<'\n';
++    }
++    return out.str();
++}
++}
+--- a/Plugins/AirSim/Source/AirLib/include/physics/FastPhysicsEngine.hpp
++++ b/Plugins/AirSim/Source/AirLib/include/physics/FastPhysicsEngine.hpp
+@@ -3,6 +3,7 @@
+ 
+ #ifndef airsim_core_FastPhysicsEngine_hpp
+ #define airsim_core_FastPhysicsEngine_hpp
++#include "common/parallel48_segment_trace.hpp"
+ 
+ #include "common/Common.hpp"
+ #include "physics/PhysicsEngineBase.hpp"
+@@ -81,6 +82,7 @@
+             TTimeDelta dt = clock()->updateSince(body.last_kinematics_time);
+ 
+             body.lock();
++            parallel48_trace::BodyScope trace_body(&body);
+             //get current kinematics state of the body - this state existed since last dt seconds
+             const Kinematics::State& current = body.getKinematics();
+             Kinematics::State next;
+@@ -89,6 +91,9 @@
+             //first compute the response as if there was no collision
+             //this is necessary to take in to account forces and torques generated by body
+             getNextKinematicsNoCollision(dt, body, current, next, next_wrench, wind_);
++            parallel48_trace::add("free_integration",0,0,0,0,0,0,
++                {dt,next_wrench.force.x(),next_wrench.force.y(),next_wrench.force.z(),
++                 next_wrench.torque.x(),next_wrench.torque.y(),next_wrench.torque.z(),double(body.isGrounded())});
+ 
+             //if there is collision, see if we need collision response
+             const CollisionInfo collision_info = body.getCollisionInfo();
+@@ -104,6 +109,9 @@
+             //Utils::log(Utils::stringf("T-VEL %s %" PRIu64 ": ",
+             //    VectorMath::toString(next.twist.linear).c_str(), clock()->getStepCount()));
+ 
++            parallel48_trace::add("integration",0,0,0,0,0,0,
++                {dt,next_wrench.force.x(),next_wrench.force.y(),next_wrench.force.z(),
++                 next_wrench.torque.x(),next_wrench.torque.y(),next_wrench.torque.z(),double(body.isGrounded() || collision_info.has_collided)});
+             body.setWrench(next_wrench);
+             body.updateKinematics(next);
+             body.unlock();
+--- a/Plugins/AirSim/Source/AirLib/include/physics/World.hpp
++++ b/Plugins/AirSim/Source/AirLib/include/physics/World.hpp
+@@ -11,6 +11,7 @@
+ #include "PhysicsBody.hpp"
+ #include "common/common_utils/ScheduledExecutor.hpp"
+ #include "common/ClockFactory.hpp"
++#include "common/parallel48_segment_trace.hpp"
+ 
+ namespace msr
+ {
+@@ -34,6 +35,7 @@
+         //*** Start: UpdatableState implementation ***//
+         virtual void resetImplementation() override
+         {
++            parallel48_trace::add("world_reset");
+             UpdatableContainer::resetImplementation();
+ 
+             if (physics_engine_)
+@@ -42,7 +44,8 @@
+ 
+         virtual void update() override
+         {
+-            ClockFactory::get()->step();
++            const auto sim_ns=ClockFactory::get()->step();
++            parallel48_trace::WorldScope trace_world(sim_ns);
+ 
+             //first update our objects
+             UpdatableContainer::update();
+@@ -50,6 +53,7 @@
+             //now update kinematics state
+             if (physics_engine_)
+                 physics_engine_->update();
++            trace_world.complete();
+         }
+ 
+         virtual void reportState(StateReporter& reporter) override
+@@ -68,6 +72,7 @@
+         {
+             if (physics_engine_)
+                 physics_engine_->clear();
++            parallel48_trace::add("world_clear");
+             UpdatableContainer::clear();
+         }
+ 
+@@ -76,6 +81,10 @@
+             if (physics_engine_ && member->getPhysicsBody() != nullptr)
+                 physics_engine_->insert(static_cast<PhysicsBody*>(member->getPhysicsBody()));
+ 
++            if (parallel48_trace::active() && member->getPhysicsBody()!=nullptr) {
++                parallel48_trace::BodyScope trace_body(static_cast<PhysicsBody*>(member->getPhysicsBody()));
++                parallel48_trace::add("body_insert");
++            }
+             UpdatableContainer::insert(member);
+         }
+ 
+@@ -85,6 +94,10 @@
+                 physics_engine_->erase_remove(static_cast<PhysicsBody*>(
+                     member->getPhysicsBody()));
+ 
++            if (parallel48_trace::active() && member->getPhysicsBody()!=nullptr) {
++                parallel48_trace::BodyScope trace_body(static_cast<PhysicsBody*>(member->getPhysicsBody()));
++                parallel48_trace::add("body_remove");
++            }
+             UpdatableContainer::erase_remove(member);
+         }
+ 
+--- a/Plugins/AirSim/Source/AirLib/include/vehicles/multirotor/MultiRotorPhysicsBody.hpp
++++ b/Plugins/AirSim/Source/AirLib/include/vehicles/multirotor/MultiRotorPhysicsBody.hpp
+@@ -12,6 +12,7 @@
+ #include "MultiRotorParams.hpp"
+ #include <vector>
+ #include "physics/PhysicsBody.hpp"
++#include "common/parallel48_segment_trace.hpp"
+ 
+ namespace msr
+ {
+@@ -34,6 +35,8 @@
+         virtual void resetImplementation() override
+         {
+             //reset rotors, kinematics and environment
++            parallel48_trace::BodyScope trace_body(static_cast<PhysicsBody*>(this));
++            parallel48_trace::add("body_reset");
+             PhysicsBody::resetImplementation();
+ 
+             //reset sensors last after their ground truth has been reset
+@@ -43,6 +46,7 @@
+         virtual void update() override
+         {
+             //update forces on vertices that we will use next
++            parallel48_trace::BodyScope trace_body(static_cast<PhysicsBody*>(this));
+             PhysicsBody::update();
+ 
+             //Note that controller gets updated after kinematics gets updated in updateKinematics
+@@ -84,6 +88,7 @@
+ 
+         void updateSensorsAndController()
+         {
++            parallel48_trace::BodyScope trace_body(static_cast<PhysicsBody*>(this));
+             updateSensors(*params_, getKinematics(), getEnvironment());
+ 
+             //update controller which will update actuator control signal
+--- a/Plugins/AirSim/Source/AirLib/include/vehicles/multirotor/RotorActuator.hpp
++++ b/Plugins/AirSim/Source/AirLib/include/vehicles/multirotor/RotorActuator.hpp
+@@ -10,6 +10,7 @@
+ #include "common/FirstOrderFilter.hpp"
+ #include "physics/PhysicsBodyVertex.hpp"
+ #include "RotorParams.hpp"
++#include "common/parallel48_segment_trace.hpp"
+ 
+ namespace msr
+ {
+@@ -60,6 +61,7 @@
+         void setControlSignal(real_T control_signal)
+         {
+             control_signal_filter_.setInput(Utils::clip(control_signal, 0.0f, 1.0f));
++            parallel48_trace::add("rotor_input",0,0,0,0,0,id_,{control_signal_filter_.getInput()});
+         }
+ 
+         Output getOutput() const
+@@ -87,12 +89,22 @@
+ 
+             //this will in turn call setWrench
+             PhysicsBodyVertex::update();
++            if (parallel48_trace::active()) {
++                const auto w=PhysicsBodyVertex::getWrench();
++                parallel48_trace::add("rotor_wrench",0,0,0,0,0,id_,
++                    {output_.control_signal_filtered,output_.thrust,w.force.x(),w.force.y(),w.force.z(),
++                     w.torque.x(),w.torque.y(),w.torque.z()});
++            }
+ 
+             //update our state
+             setOutput(output_, params_, control_signal_filter_, turning_direction_);
+ 
+             //update filter - this should be after so that first output is same as initial
++            const auto trace_before=control_signal_filter_.getOutput();
+             control_signal_filter_.update();
++            parallel48_trace::add("rotor_filter",0,0,0,0,0,id_,
++                {output_.control_signal_input,trace_before,control_signal_filter_.getOutput(),
++                 output_.control_signal_filtered,output_.thrust});
+         }
+ 
+         virtual void reportState(StateReporter& reporter) override
+--- a/Plugins/AirSim/Source/AirLib/include/vehicles/multirotor/firmwares/simple_flight/SimpleFlightApi.hpp
++++ b/Plugins/AirSim/Source/AirLib/include/vehicles/multirotor/firmwares/simple_flight/SimpleFlightApi.hpp
+@@ -80,6 +80,8 @@
+                     firmware_->offboardApi().setGoalAndMode(&goal,&mode,message)) {
+                     // Dedicated pilot uses a 180 ms update period and a 240 ms
+                     // PS hold cap. Keep the simulator watchdog just beyond it.
++                    parallel48_trace::add("goal_written",parallel48_trace::ptr(feature_sensor_.get()),
++                        incoming.id,incoming.previous,0,incoming.expires,0,{u[0],u[1],u[2],u[3]});
+                     params_.api_goal_timeout=250;
+                     firmware_->update();
+                     const auto ended=falcon_trace::now_ns();
+@@ -88,6 +90,8 @@
+                         applied_id_=incoming.id;
+                         adopted_ns_=ended;
+                         feature_sensor_->mark_adopted(incoming.id,ended);
++                        parallel48_trace::add("adopt",parallel48_trace::ptr(feature_sensor_.get()),
++                            incoming.id,incoming.previous,ended,incoming.expires);
+                         trace_goal_=goal;
+                         trace_mode_=mode;
+                     }
+@@ -496,7 +500,9 @@
+             auto& offboard=firmware_->offboardApi();
+             if (!offboard.hasApiControl() || (applied_id_ &&
+                 (!offboard.getGoalValue().equals4(trace_goal_) || !offboard.getGoalMode().equals4(trace_mode_)))) {
+-                applied_id_=0; adopted_ns_=0; feature_sensor_->invalidate(); return;
++                applied_id_=0; adopted_ns_=0; feature_sensor_->invalidate();
++                parallel48_trace::add("control_invalid",parallel48_trace::ptr(feature_sensor_.get()));
++                return;
+             }
+             const auto sample=falcon_trace::now_ns();
+             const auto k=getKinematicsEstimated();
+--- a/Plugins/AirSim/Source/Vehicles/Multirotor/tagged_multirotor_server.hpp
++++ b/Plugins/AirSim/Source/Vehicles/Multirotor/tagged_multirotor_server.hpp
+@@ -31,6 +31,17 @@
+         : MultirotorRpcLibServer(provider, address, port) {
+         auto* rpc_server = static_cast<rpc::server*>(getServer());
+         rpc_server->bind("falconTraceClock", [] { return now_ns(); });
++        rpc_server->bind("parallel48TraceBegin", [](uint64_t origin) { parallel48_trace::begin(origin); return true; });
++        rpc_server->bind("parallel48TraceOrigin", [](uint64_t origin) { parallel48_trace::set_origin(origin); return true; });
++        rpc_server->bind("parallel48TraceStop", [] { return parallel48_trace::stop(); });
++        rpc_server->bind("parallel48TraceRead", [](uint64_t offset, uint64_t count) { return parallel48_trace::read_chunk(offset,count); });
++        rpc_server->bind("parallel48TraceDelay", [](const std::string& name, uint64_t id, unsigned steps) {
++            parallel48_trace::delay(parallel48_trace::ptr(falcon_telemetry::sensor(name).get()),id,steps);
++            return true;
++        });
++        rpc_server->bind("parallel48TraceSensor", [](const std::string& name) {
++            return parallel48_trace::ptr(falcon_telemetry::sensor(name).get());
++        });
+         rpc_server->bind("falconFeatureRoute", [](const std::string& name, const std::string& layout,
+                                                       uint64_t origin, double ref) {
+             falcon_telemetry::sensor(name)->configure(layout,origin,ref);

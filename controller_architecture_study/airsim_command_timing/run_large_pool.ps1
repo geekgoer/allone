@@ -6,7 +6,8 @@ param([Parameter(Mandatory=$true)][string]$Output,
       [ValidateRange(15,360)][int]$StartupSeconds=50,
       [ValidateRange(0,24)][int]$MaxNewTrials=0,
       [ValidateRange(0,20)][double]$MemoryFloorGiB=0,
-      [ValidateRange(0,20)][double]$CommitFloorGiB=0)
+      [ValidateRange(0,20)][double]$CommitFloorGiB=0,
+      [string]$TraceProject='')
 $ErrorActionPreference='Stop'
 Set-Location -LiteralPath (Join-Path $PSScriptRoot '../..')
 $out=(Resolve-Path -LiteralPath $Output).Path
@@ -135,8 +136,16 @@ if($Stage -like 'six-*' -and -not (Test-Path -LiteralPath "$out/runtime/goldens_
     $lines | Set-Content -LiteralPath "$out/runtime/goldens_board.json" -Encoding utf8
 }
 $project=(Resolve-Path -LiteralPath 'controller_architecture_study/results/central_speed_ac_20261210_001/Blocks_speed').Path
+$referenceFile='controller_architecture_study/results/central_bend_severity_20261210_001/plugin_hash.txt'
+if($TraceProject) {
+    $project=(Resolve-Path -LiteralPath $TraceProject).Path
+    if($Stage -ne 'six-gate-risk' -or $project -notmatch 'central_48_parallel_[A-Za-z0-9_]+[\\/]segment[\\/]Blocks_trace$'){
+        throw 'Only the private physical trace project is allowed'
+    }
+    $referenceFile=Join-Path (Split-Path -Parent $project) 'trace_dll_sha256.txt'
+}
 $plugin=(Get-FileHash -LiteralPath "$project/Plugins/AirSim/Binaries/Win64/UE4Editor-AirSim.dll").Hash
-$old=(Get-Content -Raw -LiteralPath 'controller_architecture_study/results/central_bend_severity_20261210_001/plugin_hash.txt').Trim()
+$old=(Get-Content -Raw -LiteralPath $referenceFile).Trim()
 if($plugin -ne $old){throw 'Different contact plugin'}
 $plugin | Set-Content -LiteralPath "$out/runtime/plugin_hash.txt"
 $key=(Get-Date -Format 'yyyyMMdd_HHmmss')
